@@ -1,0 +1,326 @@
+import csv
+import io
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+from fastapi.testclient import TestClient
+from google.genai import _api_client, errors
+
+from app import db, omdb, posters, recommender, watchmode
+from app.main import app
+
+
+def csv_text(header, rows):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(header)
+    writer.writerows(rows)
+    return output.getvalue()
+
+
+def export_zip(files):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return output.getvalue()
+
+
+HEADER = ["Name", "Year", "Letterboxd URI"]
+FILMS = [
+    ["Alpha", "1980", "https://boxd.it/a"],
+    ["Beta", "1985", "https://boxd.it/b"],
+    ["Gamma", "1990", "https://boxd.it/c"],
+    ["Delta", "2000", "https://boxd.it/d"],
+]
+
+
+def sample_export():
+    return export_zip({
+        "watched.csv": csv_text(HEADER, [FILMS[0]]),
+        "ratings.csv": csv_text(HEADER + ["Rating"], [FILMS[0] + ["5"]]),
+        "watchlist.csv": csv_text(HEADER, [FILMS[1], FILMS[2]]),
+        "lists/physical-media-collection.csv": (
+            "Name,My collection\nDescription,Owned\n\n"
+            + csv_text(["Position"] + HEADER, [["1"] + FILMS[0], ["2", " beta ", "1985", ""], ["3"] + FILMS[3]])
+        ),
+    })
+
+
+def model_response(candidates):
+    return SimpleNamespace(text=json.dumps({
+        "picks": [
+            {"title": film["title"], "year": film["year"], "source": "External Suggestion",
+             "why_it_fits": "A good fit.", "gap_or_pairing_note": "", "letterboxd_uri": film["letterboxd_uri"]}
+            for film in candidates[:3]
+        ]
+    }))
+
+
+class AppTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.db_path = patch.object(db, "DB_PATH", Path(self.temp.name) / "movies.db")
+        self.db_path.start()
+        self.client = TestClient(app)
+        self.client.__enter__()
+        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(self.db_path.stop)
+        self.addCleanup(self.client.__exit__, None, None, None)
+
+    def import_sample(self):
+        response = self.client.post("/api/import", files={"file": ("export.zip", sample_export(), "application/zip")})
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_import_stats_matching_and_filters(self):
+        result = self.import_sample()
+        self.assertEqual(
+            {key: result["stats"][key] for key in ("total_watched", "total_rated", "watchlist_count", "physical_count", "unwatched_physical_count")},
+            {"total_watched": 1, "total_rated": 1, "watchlist_count": 2, "physical_count": 3, "unwatched_physical_count": 2},
+        )
+        self.assertIsNotNone(result["stats"]["last_imported"])
+        self.assertEqual(result["summary"]["rows"]["physical"], 3)
+        both = db.get_candidates(True, True, True, 1985, 1990)
+        self.assertEqual([film["title"] for film in both], ["Beta", "Gamma"])
+        self.assertEqual((both[0]["physical"], both[0]["watchlist"]), (1, 1))
+        self.assertEqual([film["title"] for film in db.get_candidates(True, False, False, None, None)], ["Alpha", "Beta", "Delta"])
+        self.assertEqual([film["title"] for film in db.get_candidates(False, True, True, None, None)], ["Beta", "Gamma"])
+        self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
+        self.assertEqual(self.client.get("/api/stats").json(), result["stats"])
+
+    def test_failed_import_preserves_previous_data_and_optional_files_clear(self):
+        before = self.import_sample()["stats"]
+        bad = export_zip({"watched.csv": "wrong,header\nx,y\n"})
+        response = self.client.post("/api/import", files={"file": ("bad.zip", bad, "application/zip")})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.get("/api/stats").json(), before)
+        missing = export_zip({"watched.csv": csv_text(HEADER, [FILMS[1]])})
+        response = self.client.post("/api/import", files={"file": ("export.zip", missing, "application/zip")})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["stats"]["total_watched"], 1)
+        self.assertEqual(response.json()["stats"]["physical_count"], 0)
+        self.assertEqual(len(response.json()["summary"]["missing_optional_files"]), 3)
+
+    def test_physical_list_export_v7_url_header_joins_watched(self):
+        physical = (
+            "Letterboxd list export v7\nDate,Name,Tags,URL,Description\n"
+            "2026-01-01,Collection,,https://example.com,\n\n"
+            + csv_text(
+                ["Position", "Name", "Year", "URL", "Description"],
+                [["1", *FILMS[0], ""], ["2", *FILMS[1], ""]],
+            )
+        )
+        archive = export_zip({
+            "watched.csv": csv_text(HEADER, [FILMS[0]]),
+            "watchlist.csv": csv_text(HEADER, [FILMS[1]]),
+            "lists/physical-media-collection.csv": physical,
+        })
+        response = self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
+        self.assertEqual(response.status_code, 200, response.text)
+        stats = response.json()["stats"]
+        self.assertEqual(stats["physical_count"], 2)
+        self.assertEqual(stats["unwatched_physical_count"], 1)
+        candidate = db.get_candidates(True, False, True, None, None)[0]
+        self.assertEqual((candidate["title"], candidate["watchlist"]), ("Beta", 1))
+
+    def test_database_failure_rolls_back_replacement(self):
+        before = self.import_sample()["stats"]
+        with db.connect() as connection:
+            connection.execute("CREATE TRIGGER reject_insert BEFORE INSERT ON movies BEGIN SELECT RAISE(ABORT, 'test'); END")
+        with self.assertRaises(Exception):
+            db.import_zip(export_zip({"watched.csv": csv_text(HEADER, [FILMS[1]])}))
+        self.assertEqual(db.get_stats(), before)
+
+    def test_fallback_and_grounded_response(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, False, None, None)
+        quota = errors.ClientError(429, {"error": {"message": "quota exceeded"}})
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key", "GEMINI_API_KEY_PAID": "paid-key"}):
+            with patch.object(recommender, "_generate", side_effect=[quota, model_response(candidates)]) as generate:
+                response = self.client.post("/api/recommend", json={"allow_rewatches": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["tier"], "paid")
+        self.assertEqual([call.args[0] for call in generate.call_args_list], ["free-key", "paid-key"])
+        self.assertEqual([pick["source"] for pick in result["picks"]], ["Physical Collection", "Both", "Physical Collection"])
+
+    def test_non_quota_error_does_not_fallback_and_unknown_pick_rejected(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        invalid = model_response(candidates)
+        invalid.text = invalid.text.replace('"title": "Beta"', '"title": "Imaginary"')
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key", "GEMINI_API_KEY_PAID": "paid-key"}):
+            with patch.object(recommender, "_generate", return_value=invalid):
+                self.assertEqual(self.client.post("/api/recommend", json={}).status_code, 502)
+            failure = errors.ClientError(403, {"error": {"message": "permission denied"}})
+            with patch.object(recommender, "_generate", side_effect=failure) as generate:
+                self.assertEqual(self.client.post("/api/recommend", json={}).status_code, 502)
+                self.assertEqual(generate.call_count, 1)
+
+    def test_transient_gemini_errors_are_retried(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        busy = errors.ServerError(503, {"error": {"message": "model overloaded"}})
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}):
+            with patch.object(recommender.time, "sleep"), patch.object(
+                recommender, "_generate", side_effect=[busy, model_response(candidates)]
+            ) as generate:
+                self.assertEqual(self.client.post("/api/recommend", json={}).status_code, 200)
+            self.assertEqual(generate.call_count, 2)
+            with patch.object(recommender.time, "sleep"), patch.object(
+                recommender, "_generate", side_effect=busy
+            ) as generate:
+                response = self.client.post("/api/recommend", json={})
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("busy", response.json()["detail"])
+        self.assertEqual(generate.call_count, recommender.GENERATE_ATTEMPTS)
+
+    def test_year_validation_and_insufficient_candidates(self):
+        self.import_sample()
+        self.assertEqual(self.client.post("/api/recommend", json={"min_year": 2000, "max_year": 1980}).status_code, 422)
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}):
+            response = self.client.post("/api/recommend", json={"physical_only": True, "min_year": 1995})
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("three matching", response.json()["detail"])
+
+    def test_sdk_serializes_pydantic_schema_without_network(self):
+        response_body = json.dumps({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": '{"picks": []}'}]},
+                "finishReason": "STOP",
+            }]
+        })
+        fake_response = _api_client.SdkHttpResponse(body=response_body, headers={})
+        with patch.object(_api_client.BaseApiClient, "request", return_value=fake_response) as request:
+            response = recommender._generate("test-key", "test prompt")
+        self.assertEqual(response.text, '{"picks": []}')
+        sent = request.call_args.args[2]
+        self.assertEqual(sent["generationConfig"]["responseMimeType"], "application/json")
+        self.assertIn("picks", sent["generationConfig"]["responseSchema"]["properties"])
+
+    def test_connection_errors_are_reported(self):
+        self.import_sample()
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}):
+            with patch.object(recommender, "_generate", side_effect=httpx.ReadTimeout("timeout")):
+                response = self.client.post("/api/recommend", json={})
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("Could not connect", response.json()["detail"])
+
+    def test_posters_come_from_tmdb_and_are_cached(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        search = [{"id": 2, "poster_path": "/beta.jpg", "release_date": "1985-06-01"}]
+        details = {
+            "runtime": 112, "genres": ["Drama", "Comedy"], "director": "Jane Doe",
+            "tmdb_rating": 7.4, "tmdb_votes": 900,
+        }
+        env = {"GEMINI_API_KEY_FREE": "free-key", "TMDB_API_KEY": "tmdb-key"}
+        with patch.dict(os.environ, env), patch.object(recommender, "_generate", return_value=model_response(candidates)):
+            with patch.object(posters, "_search", return_value=search) as tmdb:
+                with patch.object(posters, "_details", return_value=details) as detail_lookup:
+                    first = self.client.post("/api/recommend", json={}).json()
+                    second = self.client.post("/api/recommend", json={}).json()
+        pick = first["picks"][0]
+        self.assertEqual(pick["poster_url"], "https://image.tmdb.org/t/p/w342/beta.jpg")
+        self.assertEqual((pick["runtime"], pick["genres"], pick["director"]), (112, ["Drama", "Comedy"], "Jane Doe"))
+        self.assertEqual(second["picks"][0], pick)
+        self.assertEqual(tmdb.call_count, 3)
+        self.assertEqual(detail_lookup.call_count, 3)
+
+    def test_posters_are_optional_without_tmdb_key(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}, clear=False):
+            os.environ.pop("TMDB_API_KEY", None)
+            with patch.object(recommender, "_generate", return_value=model_response(candidates)):
+                with patch.object(posters, "_search") as tmdb:
+                    result = self.client.post("/api/recommend", json={}).json()
+        self.assertFalse(tmdb.called)
+        self.assertTrue(all(pick["poster_url"] is None for pick in result["picks"]))
+
+    def test_worldwide_picks_allow_external_films_but_not_watched_ones(self):
+        self.import_sample()
+        env = {"GEMINI_API_KEY_FREE": "free-key", "WATCHMODE_API_KEY": "wm-key"}
+
+        def reply(*picks):
+            films = [{"title": title, "year": year, "source": "External Suggestion", "why_it_fits": "Fits."}
+                     for title, year in picks]
+            return SimpleNamespace(text=json.dumps({"picks": films}))
+
+        external = reply(("Army of Darkness", 1992), ("Evil Dead Rise", 2023), ("Delta", 2000))
+        with patch.dict(os.environ, env), patch.object(recommender, "_generate", return_value=external):
+            with patch.object(watchmode, "_fetch", return_value=[]) as fetch:
+                result = self.client.post("/api/recommend", json={}).json()
+        self.assertEqual(
+            {pick["title"]: pick["source"] for pick in result["picks"]},
+            {"Army of Darkness": "External Suggestion", "Evil Dead Rise": "External Suggestion", "Delta": "Physical Collection"},
+        )
+        # Only films outside the physical collection are checked on Watchmode.
+        self.assertEqual(fetch.call_count, 2)
+
+        watched = reply(("Alpha", 1980), ("Army of Darkness", 1992), ("Evil Dead Rise", 2023))
+        with patch.dict(os.environ, env), patch.object(recommender, "_generate", return_value=watched):
+            response = self.client.post("/api/recommend", json={})
+        self.assertEqual(response.status_code, 502)
+
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        fetched = {"rotten_tomatoes": 94.0, "metascore": 80.0, "imdb_rating": 7.5}
+        env = {"GEMINI_API_KEY_FREE": "free-key", "OMDB_API_KEY": "omdb-key"}
+        with patch.dict(os.environ, env), patch.object(recommender, "_generate", return_value=model_response(candidates)):
+            with patch.object(omdb, "_fetch", return_value=fetched) as fetch:
+                first = self.client.post("/api/recommend", json={}).json()
+                second = self.client.post("/api/recommend", json={}).json()
+        self.assertEqual(first["picks"][0]["rotten_tomatoes"], 94.0)
+        self.assertEqual(second["picks"][0]["metascore"], 80.0)
+        self.assertEqual(fetch.call_count, 3)
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}, clear=False):
+            os.environ.pop("OMDB_API_KEY", None)
+            with patch.object(recommender, "_generate", return_value=model_response(candidates)):
+                with patch.object(omdb, "_fetch") as fetch:
+                    result = self.client.post("/api/recommend", json={}).json()
+        self.assertFalse(fetch.called)
+        self.assertIsNone(result["picks"][0]["rotten_tomatoes"])
+
+    def test_watchmode_only_checks_watchlist_only_picks(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        sources = {"Beta": "Both", "Gamma": "Watchlist", "Delta": "Physical Collection"}
+        services = [{"name": "Netflix", "type": "sub", "url": "https://netflix.com"}]
+        env = {"GEMINI_API_KEY_FREE": "free-key", "WATCHMODE_API_KEY": "wm-key"}
+        with patch.dict(os.environ, env), patch.object(recommender, "_generate", return_value=model_response(candidates)):
+            with patch.object(watchmode, "_fetch", return_value=services) as fetch:
+                first = self.client.post("/api/recommend", json={}).json()
+                self.client.post("/api/recommend", json={})
+        picks = {pick["title"]: pick for pick in first["picks"]}
+        self.assertEqual(picks["Gamma"]["where_to_watch"], services)
+        self.assertIsNone(picks["Beta"].get("where_to_watch"))
+        self.assertIsNone(picks["Delta"].get("where_to_watch"))
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.args[1:], ("Gamma", 1990))
+
+    def test_watchmode_refetches_entries_older_than_ttl(self):
+        env = {"WATCHMODE_API_KEY": "wm-key"}
+        with patch.dict(os.environ, env), patch.object(watchmode, "_fetch", return_value=[]) as fetch:
+            watchmode.availability("Gamma", 1990)
+            watchmode.availability("Gamma", 1990)
+            self.assertEqual(fetch.call_count, 1)
+            with db.connect() as connection:
+                entry = json.loads(connection.execute("SELECT data FROM watchmode_cache").fetchone()["data"])
+                entry["fetched_at"] = (datetime.now(timezone.utc) - watchmode.CACHE_TTL - timedelta(days=1)).isoformat()
+                connection.execute("UPDATE watchmode_cache SET data = ?", (json.dumps(entry),))
+            watchmode.availability("Gamma", 1990)
+        self.assertEqual(fetch.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

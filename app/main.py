@@ -1,0 +1,112 @@
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field, model_validator
+from starlette.concurrency import run_in_threadpool
+
+from app import db, omdb, posters, recommender, watchmode
+
+logger = logging.getLogger(__name__)
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+
+class _SkipHealthAccessLog(logging.Filter):
+    # Container healthchecks poll /health every 30s; hide those access lines only.
+    def filter(self, record: logging.LogRecord) -> bool:
+        return '"GET /health ' not in record.getMessage()
+
+
+logging.getLogger("uvicorn.access").addFilter(_SkipHealthAccessLog())
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init_db()
+    yield
+
+
+app = FastAPI(title="Movie Picker", lifespan=lifespan)
+
+
+class RecommendationRequest(BaseModel):
+    prompt: str = Field(default="", max_length=2000)
+    mode: Literal["Mood / Vibe Pick", "Director / Franchise Gap", "Double Feature Pairing"] = "Mood / Vibe Pick"
+    physical_only: bool = False
+    watchlist_only: bool = False
+    unwatched_only: bool = True
+    allow_rewatches: bool = False
+    min_year: int | None = Field(default=None, ge=1, le=9999)
+    max_year: int | None = Field(default=None, ge=1, le=9999)
+
+    @model_validator(mode="after")
+    def check_years(self):
+        if self.min_year is not None and self.max_year is not None and self.min_year > self.max_year:
+            raise ValueError("Minimum year cannot exceed maximum year.")
+        return self
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    return FileResponse(Path(__file__).parent / "templates" / "index.html")
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/stats")
+def stats():
+    return db.get_stats()
+
+
+@app.post("/api/import")
+async def import_movies(file: Annotated[UploadFile, File()]):
+    try:
+        if not file.filename or not file.filename.lower().endswith(".zip"):
+            raise HTTPException(status_code=400, detail="Choose a Letterboxd ZIP file.")
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="ZIP upload exceeds the 20 MB limit.")
+        try:
+            return await run_in_threadpool(db.import_zip, content)
+        except db.ImportErrorDetail as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        await file.close()
+
+
+@app.post("/api/recommend")
+def recommend(request: RecommendationRequest):
+    unwatched = request.unwatched_only and not request.allow_rewatches
+    # With neither collection box ticked, picks can come from any film in the world.
+    worldwide = None
+    candidates = []
+    if request.physical_only or request.watchlist_only:
+        candidates = db.get_candidates(
+            request.physical_only, request.watchlist_only, unwatched, request.min_year, request.max_year,
+        )
+    else:
+        worldwide = {
+            "owned": db.get_all_movies(),
+            "exclude_watched": unwatched,
+            "min_year": request.min_year,
+            "max_year": request.max_year,
+        }
+        worldwide["excluded"] = [movie for movie in worldwide["owned"] if movie["watched"]] if unwatched else []
+    try:
+        result = recommender.recommend(candidates, db.get_taste(), request.prompt, request.mode, worldwide)
+    except recommender.RecommendationError as exc:
+        logger.warning("Recommendation failed: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    for pick in result["picks"]:
+        pick.update(posters.movie_info(pick["title"], pick["year"]))
+        pick.update(omdb.ratings(pick["title"], pick["year"]))
+        # Watchmode credits are limited, so skip films in the physical collection.
+        if pick["source"] not in ("Physical Collection", "Both"):
+            pick.update(watchmode.availability(pick["title"], pick["year"]))
+    return result

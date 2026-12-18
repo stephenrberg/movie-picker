@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Movie Picker</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; background: #101117; color: #f3f2f6; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at 75% -15%, #35304b 0, transparent 42%), #101117; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    .wrap { max-width: 1200px; padding: 48px 28px 80px; margin: auto; }
+    .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
+    .eyebrow { color: #c1a8ff; text-transform: uppercase; letter-spacing: .16em; font-size: .72rem; font-weight: 750; margin: 0 0 12px; }
+    h1 { margin: 0; font-size: clamp(2.2rem, 5vw, 3.6rem); letter-spacing: -.055em; line-height: 1.05; }
+    .subtitle { color: #aaa9b9; margin: 12px 0 0; line-height: 1.5; }
+    .upload { background: #25232f; border: 1px solid #494456; color: #f4efff; border-radius: 12px; padding: 13px 18px; font-weight: 700; white-space: nowrap; }
+    .upload:hover, .upload:focus-visible { background: #33303f; }
+    .drop-zone.dragging { outline: 2px dashed #c1a8ff; outline-offset: 10px; border-radius: 8px; }
+    .status { min-height: 1.5em; margin: 12px 0 0; font-size: .85rem; color: #b6b3c5; }
+    .error { color: #ff9aab !important; }
+    .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin: 30px 0 12px; }
+    .stat, .panel, .card { border: 1px solid #302f3c; background: #1b1b25; border-radius: 16px; }
+    .stat { padding: 19px; min-height: 103px; }
+    .stat strong { display: block; font-size: 1.8rem; letter-spacing: -.04em; }
+    .stat span { display: block; color: #aaa8b8; font-size: .8rem; margin-top: 5px; }
+    .last-import { color: #888697; font-size: .8rem; margin: 0 0 30px; }
+    .panel { padding: 26px; }
+    h2 { font-size: 1.2rem; letter-spacing: -.02em; margin: 0 0 6px; }
+    .hint { margin: 0; font-size: .86rem; line-height: 1.5; color: #a4a2b3; }
+    .filters { display: flex; flex-wrap: wrap; gap: 10px; margin: 22px 0; }
+    .toggle { display: inline-flex; gap: 8px; align-items: center; padding: 9px 11px; background: #262631; border: 1px solid #3b3948; border-radius: 9px; font-size: .83rem; }
+    input[type=checkbox] { accent-color: #bba1ff; width: 15px; height: 15px; margin: 0; }
+    .fields { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 12px; }
+    label.field { display: block; color: #c2bfce; font-size: .8rem; font-weight: 650; }
+    input[type=number], select, textarea { display: block; width: 100%; margin-top: 8px; padding: 12px; color: #f2f0f7; border: 1px solid #41404e; border-radius: 9px; background: #14141c; outline: none; }
+    input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid #c1a8ff; outline-offset: 2px; }
+    textarea { min-height: 105px; resize: vertical; line-height: 1.5; }
+    .mood { margin-top: 18px; }
+    .actions { display: flex; align-items: center; gap: 14px; margin-top: 16px; flex-wrap: wrap; }
+    .primary { border: 0; background: #c4a9ff; color: #1c132d; font-weight: 800; border-radius: 10px; padding: 13px 22px; }
+    .primary:hover { background: #d3bfff; }
+    button:disabled { opacity: .6; cursor: wait; }
+    .spinner { display: inline-block; vertical-align: middle; width: 15px; height: 15px; border: 2px solid #5b4975; border-top-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; margin-right: 7px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .results { margin-top: 36px; }
+    .results-heading { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+    .results-heading h2 { margin: 0; }
+    .badge { display: inline-block; border-radius: 999px; padding: 5px 9px; background: #383044; color: #ddcaff; font-size: .7rem; font-weight: 750; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 14px; }
+    .card { padding: 22px; display: flex; flex-direction: column; align-items: flex-start; }
+    .poster { display: block; width: 100%; max-width: 200px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 10px; background: #14141c; }
+    .poster-placeholder { display: flex; align-items: center; justify-content: center; border: 1px dashed #41404e; color: #6f6c7e; font-size: .8rem; }
+    .card h3 { margin: 15px 0 4px; font-size: 1.2rem; line-height: 1.25; }
+    .year { color: #a4a2b3; font-size: .86rem; }
+    .facts { color: #a4a2b3 !important; font-size: .8rem !important; line-height: 1.5 !important; margin: 8px 0 0 !important; }
+    .card p { color: #d0cdda; font-size: .9rem; line-height: 1.55; margin: 16px 0 0; }
+    .card .note { color: #bdacd7; border-left: 2px solid #7f689e; padding-left: 10px; }
+    .card a { color: #cbb2ff; font-size: .82rem; font-weight: 700; margin-top: auto; padding-top: 20px; }
+    @media (max-width: 850px) { .stats { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 560px) {
+      .wrap { padding: 30px 16px 60px; }
+      .top { flex-direction: column; }
+      .stats { grid-template-columns: repeat(2, 1fr); }
+      .fields { grid-template-columns: 1fr 1fr; }
+      .fields .mode { grid-column: 1 / -1; }
+      .panel { padding: 20px; }
+    }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="drop-zone" id="drop-zone">
+      <div class="top">
+        <div>
+          <p class="eyebrow">Your collection, curated</p>
+          <h1>Movie Picker<span style="color:#c4a9ff">.</span></h1>
+          <p class="subtitle">Less scrolling. More watching. Find your next great film.</p>
+        </div>
+        <div>
+          <input type="file" id="file" accept=".zip,application/zip" hidden>
+          <button type="button" class="upload" id="upload">↑ &nbsp;Upload Letterboxd ZIP</button>
+        </div>
+      </div>
+      <p class="status" id="upload-status" role="status">Drop a Letterboxd export here, or choose a ZIP to get started.</p>
+    </header>
+
+    <section class="stats" aria-label="Collection statistics">
+      <div class="stat"><strong id="total_watched">—</strong><span>Total watched</span></div>
+      <div class="stat"><strong id="total_rated">—</strong><span>Total rated</span></div>
+      <div class="stat"><strong id="watchlist_count">—</strong><span>On watchlist</span></div>
+      <div class="stat"><strong id="physical_count">—</strong><span>Physical collection</span></div>
+      <div class="stat"><strong id="unwatched_physical_count">—</strong><span>Unwatched physical</span></div>
+    </section>
+    <p class="last-import" id="last-import">Last imported: never</p>
+
+    <section class="panel" aria-labelledby="finder-title">
+      <h2 id="finder-title">What are you in the mood for?</h2>
+      <p class="hint">Set the scene, narrow your collection, and let Gemini do the rest.</p>
+      <form id="pick-form">
+        <div class="filters">
+          <label class="toggle"><input type="checkbox" id="physical"> Physical collection only</label>
+          <label class="toggle"><input type="checkbox" id="watchlist"> Watchlist only</label>
+          <label class="toggle"><input type="checkbox" id="unwatched" checked> Unwatched only</label>
+          <label class="toggle"><input type="checkbox" id="rewatches"> Allow rewatches</label>
+        </div>
+        <div class="fields">
+          <label class="field mode">Mode
+            <select id="mode">
+              <option>Mood / Vibe Pick</option>
+              <option>Director / Franchise Gap</option>
+              <option>Double Feature Pairing</option>
+            </select>
+          </label>
+          <label class="field">From year<input type="number" id="min-year" min="1" max="9999" placeholder="e.g. 1980"></label>
+          <label class="field">To year<input type="number" id="max-year" min="1" max="9999" placeholder="e.g. 1999"></label>
+        </div>
+        <label class="field mood">The vibe
+          <textarea id="prompt" maxlength="2000" placeholder="80s sci-fi, short horror under 95 minutes, something like Evil Dead 2..."></textarea>
+        </label>
+        <div class="actions">
+          <button class="primary" id="pick-button" type="submit">Pick movies &nbsp;✦</button>
+          <span class="hint" id="pick-status" role="status"></span>
+        </div>
+      </form>
+    </section>
+
+    <section class="results" id="results" hidden aria-labelledby="results-title">
+      <div class="results-heading"><h2 id="results-title">Your picks</h2><span class="badge" id="tier"></span></div>
+      <div class="cards" id="cards"></div>
+    </section>
+  </main>
+  <script>
+    const $ = id => document.getElementById(id);
+    const setStatus = (id, message, error = false) => {
+      $(id).textContent = message;
+      $(id).classList.toggle("error", error);
+    };
+    async function readResponse(response) {
+      const body = await response.json();
+      if (!response.ok) {
+        const detail = typeof body.detail === "string" ? body.detail : "Please check your input and try again.";
+        throw new Error(detail);
+      }
+      return body;
+    }
+    function showStats(stats) {
+      for (const key of ["total_watched", "total_rated", "watchlist_count", "physical_count", "unwatched_physical_count"]) {
+        $(key).textContent = stats[key].toLocaleString();
+      }
+      $("last-import").textContent = "Last imported: " + (stats.last_imported ? new Date(stats.last_imported).toLocaleString() : "never");
+    }
+    async function upload(file) {
+      if (!file) return;
+      const button = $("upload");
+      button.disabled = true;
+      setStatus("upload-status", "Importing your collection…");
+      try {
+        const form = new FormData();
+        form.append("file", file);
+        const data = await readResponse(await fetch("/api/import", { method: "POST", body: form }));
+        showStats(data.stats);
+        const missing = data.summary.missing_optional_files;
+        const rows = data.summary.rows;
+        let message = `Import complete: ${rows.watched} watched, ${rows.ratings} ratings, ${rows.watchlist} watchlist, ${rows.physical} physical rows.`;
+        if (missing.length) message += " Optional files not found: " + missing.join(", ") + ".";
+        setStatus("upload-status", message);
+        $("results").hidden = true;
+      } catch (error) {
+        setStatus("upload-status", error.message || "Import failed.", true);
+      } finally {
+        button.disabled = false;
+        $("file").value = "";
+      }
+    }
+    $("upload").addEventListener("click", () => $("file").click());
+    $("file").addEventListener("change", event => upload(event.target.files[0]));
+    const dropZone = $("drop-zone");
+    for (const eventName of ["dragenter", "dragover"]) dropZone.addEventListener(eventName, event => {
+      event.preventDefault();
+      dropZone.classList.add("dragging");
+    });
+    for (const eventName of ["dragleave", "drop"]) dropZone.addEventListener(eventName, event => {
+      event.preventDefault();
+      dropZone.classList.remove("dragging");
+    });
+    dropZone.addEventListener("drop", event => { if (!$("upload").disabled) upload(event.dataTransfer.files[0]); });
+    $("unwatched").addEventListener("change", () => { if ($("unwatched").checked) $("rewatches").checked = false; });
+    $("rewatches").addEventListener("change", () => { if ($("rewatches").checked) $("unwatched").checked = false; });
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+    function formatRuntime(minutes) {
+      const hours = Math.floor(minutes / 60);
+      const rest = minutes % 60;
+      return hours ? `${hours}h ${rest}m` : `${rest}m`;
+    }
+    function showPicks(data) {
+      const cards = $("cards");
+      cards.replaceChildren();
+      for (const pick of data.picks) {
+        const card = element("article", "", "card");
+        let poster;
+        if (pick.poster_url) {
+          poster = element("img", "", "poster");
+          poster.src = pick.poster_url;
+          poster.alt = `Poster for ${pick.title}`;
+          poster.loading = "lazy";
+        } else {
+          poster = element("div", "No poster", "poster poster-placeholder");
+        }
+        card.append(poster, element("span", pick.source, "badge"), element("h3", pick.title), element("span", String(pick.year), "year"));
+        const facts = [];
+        if (pick.runtime) facts.push(formatRuntime(pick.runtime));
+        if (pick.genres.length) facts.push(pick.genres.join(", "));
+        if (pick.director) facts.push("Dir. " + pick.director);
+        if (pick.tmdb_rating) facts.push(`★ ${pick.tmdb_rating.toFixed(1)} TMDB`);
+        if (pick.rotten_tomatoes != null) facts.push(`🍅 ${Math.round(pick.rotten_tomatoes)}%`);
+        if (pick.metascore != null) facts.push(`Metascore ${Math.round(pick.metascore)}`);
+        if (facts.length) card.append(element("p", facts.join(" · "), "facts"));
+        const services = pick.where_to_watch || [];
+        if (services.length) {
+          const labels = { sub: "subscription", free: "free", rent: "rent", buy: "buy", tve: "TV app" };
+          const list = services.map(service => `${service.name} (${labels[service.type] || service.type})`);
+          card.append(element("p", "Watch in AU: " + list.join(", "), "facts"));
+        }
+        card.append(element("p", pick.why_it_fits));
+        if (pick.gap_or_pairing_note) card.append(element("p", pick.gap_or_pairing_note, "note"));
+        if (pick.letterboxd_uri) {
+          const link = element("a", "View on Letterboxd ↗");
+          link.href = pick.letterboxd_uri;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          card.append(link);
+        }
+        cards.append(card);
+      }
+      $("tier").textContent = data.tier + " tier";
+      $("results").hidden = false;
+    }
+    $("pick-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const button = $("pick-button");
+      button.disabled = true;
+      button.innerHTML = '<span class="spinner" aria-hidden="true"></span> Finding your picks';
+      setStatus("pick-status", "Searching your collection…");
+      $("results").hidden = true;
+      try {
+        const value = id => $(id).value === "" ? null : Number($(id).value);
+        const request = {
+          prompt: $("prompt").value, mode: $("mode").value,
+          physical_only: $("physical").checked, watchlist_only: $("watchlist").checked,
+          unwatched_only: $("unwatched").checked, allow_rewatches: $("rewatches").checked,
+          min_year: value("min-year"), max_year: value("max-year")
+        };
+        const data = await readResponse(await fetch("/api/recommend", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request)
+        }));
+        showPicks(data);
+        setStatus("pick-status", "");
+      } catch (error) {
+        setStatus("pick-status", error.message || "Could not get recommendations.", true);
+      } finally {
+        button.disabled = false;
+        button.textContent = "Pick movies ✦";
+      }
+    });
+    fetch("/api/stats").then(readResponse).then(showStats).catch(error => setStatus("upload-status", error.message || "Could not load collection stats.", true));
+  </script>
+</body>
+</html>

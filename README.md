@@ -1,0 +1,33 @@
+# Movie Picker
+
+A self-hosted dashboard that imports a Letterboxd export and asks Gemini to recommend movies from your physical collection and watchlist.
+
+## Setup
+
+1. Copy the configuration and add your Gemini API key(s):
+
+   ```sh
+   cp .env.example .env
+   ```
+
+   On Windows PowerShell, use `Copy-Item .env.example .env`. Set `GEMINI_API_KEY_FREE` and optionally `GEMINI_API_KEY_PAID`. The paid key is used if the free key hits a quota or rate limit; if only a paid key is configured, it is used directly. The default model is `gemini-3.5-flash-lite`; set `GEMINI_MODEL` to a model available to your keys if needed. Optionally set `TMDB_API_KEY` (a free TMDB API key) to show movie posters, runtime, genres, director and TMDB rating on the picks; without it, the cards show a placeholder and no extra details. Optionally set `OMDB_API_KEY` (a free key from omdbapi.com) to also show Rotten Tomatoes and Metascore scores. Optionally set `WATCHMODE_API_KEY` (a free key from api.watchmode.com) to show where a pick can be watched in Australia. Watchmode's free plan has a monthly credit limit, so it is only queried for picks that aren't in your physical collection; those films are never looked up.
+
+2. Start the app:
+
+   ```sh
+   docker compose up -d --build
+   ```
+
+3. Open `http://localhost:8080`, or point Nginx Proxy Manager at the server's port 8080. Export your data from Letterboxd, then upload the ZIP on the dashboard.
+
+The SQLite database persists in `./data/movies.db`. Back up this directory to preserve your import. Each successful import **replaces** the previous one; missing optional files are treated as empty and shown in the import summary. `watched.csv` is required. The physical collection must be exported as `lists/physical-media-collection.csv`. ZIP uploads are limited to 20 MB, and the relevant uncompressed CSVs to 50 MB total.
+
+## Using the picker
+
+- With neither scope selected, picks can be any film in the world, and films you've watched are excluded while Unwatched only is on. Selecting the physical collection and/or watchlist limits candidates to those films.
+- Unwatched only is on by default. Allow rewatches turns it off; clearing Unwatched only also includes watched films. Year filters are inclusive. Films without a year remain in your statistics but are not candidates.
+- Recommendations are limited to the filtered candidates when a collection scope is selected. Worldwide picks are not checked against TMDB, so a film Gemini invents can slip through; films not in your import are labelled External Suggestion. At least three matching candidates are required for collection scopes. The app derives each pick's source and links from the import.
+- Posters and movie details (runtime, genres, director, TMDB rating) are looked up by title and year on TMDB (when `TMDB_API_KEY` is set). Rotten Tomatoes and Metascore scores come from OMDb (when `OMDB_API_KEY` is set). Watch-availability in Australia comes from Watchmode (when `WATCHMODE_API_KEY` is set) for picks not in your physical collection. Each of these is cached in the database. Watchmode's terms apply to its data. TMDB's and OMDb's terms apply to their data and images. TMDB's terms apply to its data and images.
+- The candidate list, top 30 rated films, and your prompt are sent to Gemini when you request picks. Your API keys and full ZIP are not sent as prompt content. Google processes these requests under its applicable terms; paid-tier use can incur charges.
+
+The app is intended for a trusted private network. It has no login or rate limiting; protect it with authentication and HTTPS at your reverse proxy before exposing it publicly. `/health` is available for container health checks.
