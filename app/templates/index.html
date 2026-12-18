@@ -34,8 +34,21 @@
     .filters { display: flex; flex-wrap: wrap; gap: 10px; margin: 22px 0; }
     .toggle { display: inline-flex; gap: 8px; align-items: center; padding: 9px 11px; background: #262631; border: 1px solid #3b3948; border-radius: 9px; font-size: .83rem; }
     input[type=checkbox] { accent-color: #bba1ff; width: 15px; height: 15px; margin: 0; }
-    .fields { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 12px; }
+    .fields { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; }
     label.field { display: block; color: #c2bfce; font-size: .8rem; font-weight: 650; }
+    .year-range { color: #c2bfce; font-size: .8rem; font-weight: 650; padding: 12px 16px 0; border: 1px solid #41404e; border-radius: 9px; background: #14141c; }
+    .year-range-header { display: flex; justify-content: space-between; align-items: baseline; }
+    .year-range-header strong { color: #f2f0f7; font-size: .9rem; }
+    .range-wrap { position: relative; height: 34px; margin-top: 4px; }
+    .range-track, .range-fill { position: absolute; top: 50%; height: 6px; margin-top: -3px; border-radius: 3px; }
+    .range-track { left: 0; right: 0; background: #41404e; }
+    .range-fill { background: #c4a9ff; }
+    .range-wrap input[type=range] { position: absolute; left: 0; top: 0; width: 100%; height: 34px; margin: 0; background: transparent; pointer-events: none; -webkit-appearance: none; appearance: none; outline: none; }
+    .range-wrap input[type=range]::-webkit-slider-runnable-track { background: transparent; height: 34px; }
+    .range-wrap input[type=range]::-moz-range-track { background: transparent; height: 34px; }
+    .range-wrap input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; pointer-events: auto; width: 18px; height: 18px; margin-top: 8px; border: 0; border-radius: 50%; background: #c4a9ff; cursor: pointer; }
+    .range-wrap input[type=range]::-moz-range-thumb { pointer-events: auto; width: 18px; height: 18px; border: 0; border-radius: 50%; background: #c4a9ff; cursor: pointer; }
+    .range-wrap input[type=range]:focus-visible::-webkit-slider-thumb { outline: 2px solid #c1a8ff; outline-offset: 2px; }
     input[type=number], select, textarea { display: block; width: 100%; margin-top: 8px; padding: 12px; color: #f2f0f7; border: 1px solid #41404e; border-radius: 9px; background: #14141c; outline: none; }
     input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid #c1a8ff; outline-offset: 2px; }
     textarea { min-height: 105px; resize: vertical; line-height: 1.5; }
@@ -66,7 +79,7 @@
       .top { flex-direction: column; }
       .stats { grid-template-columns: repeat(2, 1fr); }
       .fields { grid-template-columns: 1fr 1fr; }
-      .fields .mode { grid-column: 1 / -1; }
+      .fields .mode, .fields .year-range { grid-column: 1 / -1; }
       .panel { padding: 20px; }
     }
     @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
@@ -115,8 +128,15 @@
               <option>Double Feature Pairing</option>
             </select>
           </label>
-          <label class="field">From year<input type="number" id="min-year" min="1" max="9999" placeholder="e.g. 1980"></label>
-          <label class="field">To year<input type="number" id="max-year" min="1" max="9999" placeholder="e.g. 1999"></label>
+          <div class="field year-range">
+            <div class="year-range-header"><span id="year-range-title">Release years</span><strong id="year-range-label"></strong></div>
+            <div class="range-wrap">
+              <div class="range-track"></div>
+              <div class="range-fill" id="range-fill"></div>
+              <input type="range" id="min-year" aria-label="Earliest release year" step="1">
+              <input type="range" id="max-year" aria-label="Latest release year" step="1">
+            </div>
+          </div>
         </div>
         <label class="field mood">The vibe
           <textarea id="prompt" maxlength="2000" placeholder="80s sci-fi, short horror under 95 minutes, something like Evil Dead 2..."></textarea>
@@ -194,6 +214,38 @@
       if (className) node.className = className;
       return node;
     }
+    const MIN_YEAR = 1950;
+    const THIS_YEAR = new Date().getFullYear();
+    function setupYearRange() {
+      const minInput = $("min-year");
+      const maxInput = $("max-year");
+      for (const input of [minInput, maxInput]) {
+        input.min = MIN_YEAR;
+        input.max = THIS_YEAR;
+      }
+      minInput.value = MIN_YEAR;
+      maxInput.value = THIS_YEAR;
+      const render = () => {
+        const low = Number(minInput.value);
+        const high = Number(maxInput.value);
+        const span = THIS_YEAR - MIN_YEAR;
+        $("range-fill").style.left = `${(low - MIN_YEAR) / span * 100}%`;
+        $("range-fill").style.right = `${(THIS_YEAR - high) / span * 100}%`;
+        $("year-range-label").textContent = `${low} – ${high === THIS_YEAR ? "Present" : high}`;
+        // Keep the lower handle grabbable when both handles sit at the top of the range.
+        minInput.style.zIndex = low === THIS_YEAR ? 3 : 2;
+      };
+      minInput.addEventListener("input", () => {
+        if (Number(minInput.value) > Number(maxInput.value)) minInput.value = maxInput.value;
+        render();
+      });
+      maxInput.addEventListener("input", () => {
+        if (Number(maxInput.value) < Number(minInput.value)) maxInput.value = minInput.value;
+        render();
+      });
+      render();
+    }
+    setupYearRange();
     function formatRuntime(minutes) {
       const hours = Math.floor(minutes / 60);
       const rest = minutes % 60;
@@ -250,12 +302,15 @@
       setStatus("pick-status", "Searching your collection…");
       $("results").hidden = true;
       try {
-        const value = id => $(id).value === "" ? null : Number($(id).value);
+        const minYear = Number($("min-year").value);
+        const maxYear = Number($("max-year").value);
         const request = {
           prompt: $("prompt").value, mode: $("mode").value,
           physical_only: $("physical").checked, watchlist_only: $("watchlist").checked,
           unwatched_only: $("unwatched").checked,
-          min_year: value("min-year"), max_year: value("max-year")
+          // The right end is open-ended: "Present" has no upper bound.
+          min_year: minYear,
+          max_year: maxYear === THIS_YEAR ? null : maxYear
         };
         const data = await readResponse(await fetch("/api/recommend", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request)
