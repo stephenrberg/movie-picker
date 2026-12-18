@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
@@ -38,7 +38,6 @@ class RecommendationRequest(BaseModel):
     physical_only: bool = False
     watchlist_only: bool = False
     unwatched_only: bool = True
-    allow_rewatches: bool = False
     min_year: int | None = Field(default=None, ge=1, le=9999)
     max_year: int | None = Field(default=None, ge=1, le=9999)
 
@@ -52,6 +51,17 @@ class RecommendationRequest(BaseModel):
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(Path(__file__).parent / "templates" / "index.html")
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+def favicon():
+    return FileResponse(Path(__file__).parent / "static" / "favicon.svg", media_type="image/svg+xml")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon_ico():
+    # Browsers request /favicon.ico by default; point them at the SVG instead.
+    return RedirectResponse("/favicon.svg", status_code=301)
 
 
 @app.get("/health")
@@ -82,7 +92,7 @@ async def import_movies(file: Annotated[UploadFile, File()]):
 
 @app.post("/api/recommend")
 def recommend(request: RecommendationRequest):
-    unwatched = request.unwatched_only and not request.allow_rewatches
+    unwatched = request.unwatched_only
     # With neither collection box ticked, picks can come from any film in the world.
     worldwide = None
     candidates = []

@@ -97,6 +97,14 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
         self.assertEqual(self.client.get("/api/stats").json(), result["stats"])
 
+    def test_favicon_served_and_linked(self):
+        response = self.client.get("/favicon.svg")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "image/svg+xml")
+        redirect = self.client.get("/favicon.ico", follow_redirects=False)
+        self.assertEqual((redirect.status_code, redirect.headers["location"]), (301, "/favicon.svg"))
+        self.assertIn('href="/favicon.svg"', self.client.get("/").text)
+
     def test_failed_import_preserves_previous_data_and_optional_files_clear(self):
         before = self.import_sample()["stats"]
         bad = export_zip({"watched.csv": "wrong,header\nx,y\n"})
@@ -146,7 +154,7 @@ class AppTests(unittest.TestCase):
         quota = errors.ClientError(429, {"error": {"message": "quota exceeded"}})
         with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key", "GEMINI_API_KEY_PAID": "paid-key"}):
             with patch.object(recommender, "_generate", side_effect=[quota, model_response(candidates)]) as generate:
-                response = self.client.post("/api/recommend", json={"allow_rewatches": True})
+                response = self.client.post("/api/recommend", json={"unwatched_only": False})
         self.assertEqual(response.status_code, 200, response.text)
         result = response.json()
         self.assertEqual(result["tier"], "paid")
