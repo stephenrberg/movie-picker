@@ -85,7 +85,7 @@ def _in_year_range(year, worldwide):
     )
 
 
-def _build_request(candidates, taste, prompt, mode, worldwide):
+def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None):
     if worldwide is None:
         instructions = (
             "You are a movie recommendation assistant. Select 3 to 9 distinct films exclusively "
@@ -114,15 +114,22 @@ def _build_request(candidates, taste, prompt, mode, worldwide):
             "year_range": [worldwide["min_year"], worldwide["max_year"]],
             "taste": taste,
         }
+    if max_runtime is not None:
+        instructions += (
+            f"Hard constraint: every pick must run {max_runtime} minutes or less. This overrides the user's "
+            f"request if it asks for longer films. Only pick films you are confident run that long or shorter. "
+            f"Runtime limit: {max_runtime} minutes.\n"
+        )
     return instructions + json.dumps(data, ensure_ascii=False)
 
 
-def recommend(candidates, taste, prompt, mode, worldwide=None):
+def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None):
     """Pick films from the candidates, or from any film when worldwide is set.
 
     worldwide is None for collection scopes. Otherwise it is a dict with keys owned (every movie in the
     import), excluded (films to avoid), min_year and max_year. Worldwide picks that are not in owned are
-    returned as External Suggestion.
+    returned as External Suggestion. max_runtime (minutes) is passed to Gemini as a constraint; the caller
+    enforces it against TMDB runtimes.
     """
     free_key = os.environ.get("GEMINI_API_KEY_FREE", "").strip()
     paid_key = os.environ.get("GEMINI_API_KEY_PAID", "").strip()
@@ -131,7 +138,7 @@ def recommend(candidates, taste, prompt, mode, worldwide=None):
     if worldwide is None and len(candidates) < 3:
         raise RecommendationError("At least three matching movies with known years are needed. Try relaxing the filters.")
 
-    request = _build_request(candidates, taste, prompt, mode, worldwide)
+    request = _build_request(candidates, taste, prompt, mode, worldwide, max_runtime)
     tier = "free" if free_key else "paid"
     try:
         try:

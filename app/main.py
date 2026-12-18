@@ -12,6 +12,8 @@ from app import db, omdb, posters, recommender, watchmode
 
 logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+# Dropdown runtime (minutes) -> hard limit in minutes sent to Gemini and enforced against TMDB.
+RUNTIME_LIMITS = {90: 105, 120: 130, 180: 185}
 
 
 class _SkipHealthAccessLog(logging.Filter):
@@ -40,6 +42,7 @@ class RecommendationRequest(BaseModel):
     unwatched_only: bool = True
     min_year: int | None = Field(default=None, ge=1, le=9999)
     max_year: int | None = Field(default=None, ge=1, le=9999)
+    max_runtime: Literal[90, 120, 180] | None = None
 
     @model_validator(mode="after")
     def check_years(self):
@@ -93,6 +96,8 @@ async def import_movies(file: Annotated[UploadFile, File()]):
 @app.post("/api/recommend")
 def recommend(request: RecommendationRequest):
     unwatched = request.unwatched_only
+    # The dropdown shows the nominal length; the hard limit is a little looser so shorter films aren't dropped.
+    max_runtime = RUNTIME_LIMITS.get(request.max_runtime)
     # With neither collection box ticked, picks can come from any film in the world.
     worldwide = None
     candidates = []
@@ -109,14 +114,22 @@ def recommend(request: RecommendationRequest):
         }
         worldwide["excluded"] = [movie for movie in worldwide["owned"] if movie["watched"]] if unwatched else []
     try:
-        result = recommender.recommend(candidates, db.get_taste(), request.prompt, request.mode, worldwide)
+        result = recommender.recommend(
+            candidates, db.get_taste(), request.prompt, request.mode, worldwide, max_runtime,
+        )
     except recommender.RecommendationError as exc:
         logger.warning("Recommendation failed: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    picks = []
     for pick in result["picks"]:
         pick.update(posters.movie_info(pick["title"], pick["year"]))
+        # Runtime comes from TMDB, so enforce the limit here; picks with unknown runtime are kept.
+        if max_runtime and pick.get("runtime") and pick["runtime"] > max_runtime:
+            continue
         pick.update(omdb.ratings(pick["title"], pick["year"]))
         # Watchmode credits are limited, so skip films in the physical collection.
         if pick["source"] not in ("Physical Collection", "Both"):
             pick.update(watchmode.availability(pick["title"], pick["year"]))
+        picks.append(pick)
+    result["picks"] = picks
     return result

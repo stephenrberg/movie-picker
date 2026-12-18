@@ -255,6 +255,20 @@ class AppTests(unittest.TestCase):
         self.assertFalse(tmdb.called)
         self.assertTrue(all(pick["poster_url"] is None for pick in result["picks"]))
 
+    def test_max_runtime_drops_long_picks_and_rejects_other_values(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        self.assertEqual(self.client.post("/api/recommend", json={"max_runtime": 100}).status_code, 422)
+        env = {"GEMINI_API_KEY_FREE": "free-key", "TMDB_API_KEY": "tmdb-key"}
+        with patch.dict(os.environ, env), patch.object(recommender, "_generate", return_value=model_response(candidates)) as generate:
+            with patch.object(posters, "movie_info", return_value={"runtime": 130}):
+                result = self.client.post("/api/recommend", json={"max_runtime": 90}).json()
+            self.assertEqual(result["picks"], [])
+            self.assertIn("105 minutes or less", generate.call_args.args[1])
+            with patch.object(posters, "movie_info", return_value={"runtime": None}):
+                kept = self.client.post("/api/recommend", json={"max_runtime": 90}).json()
+        self.assertTrue(kept["picks"])
+
     def test_worldwide_picks_allow_external_films_but_not_watched_ones(self):
         self.import_sample()
         env = {"GEMINI_API_KEY_FREE": "free-key", "WATCHMODE_API_KEY": "wm-key"}

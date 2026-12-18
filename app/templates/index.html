@@ -34,7 +34,7 @@
     .filters { display: flex; flex-wrap: wrap; gap: 10px; margin: 22px 0; }
     .toggle { display: inline-flex; gap: 8px; align-items: center; padding: 9px 11px; background: #262631; border: 1px solid #3b3948; border-radius: 9px; font-size: .83rem; }
     input[type=checkbox] { accent-color: #bba1ff; width: 15px; height: 15px; margin: 0; }
-    .fields { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; }
+    .fields { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 12px; }
     label.field { display: block; color: #c2bfce; font-size: .8rem; font-weight: 650; }
     .year-range { color: #c2bfce; font-size: .8rem; font-weight: 650; padding: 12px 16px 0; border: 1px solid #41404e; border-radius: 9px; background: #14141c; }
     .year-range-header { display: flex; justify-content: space-between; align-items: baseline; }
@@ -79,7 +79,7 @@
       .top { flex-direction: column; }
       .stats { grid-template-columns: repeat(2, 1fr); }
       .fields { grid-template-columns: 1fr 1fr; }
-      .fields .mode, .fields .year-range { grid-column: 1 / -1; }
+      .fields .mode, .fields .runtime, .fields .year-range { grid-column: 1 / -1; }
       .panel { padding: 20px; }
     }
     @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2s; } }
@@ -126,6 +126,14 @@
               <option>Mood / Vibe Pick</option>
               <option>Director / Franchise Gap</option>
               <option>Double Feature Pairing</option>
+            </select>
+          </label>
+          <label class="field runtime">Average runtime
+            <select id="max-runtime">
+              <option value="90">90 minutes</option>
+              <option value="120">2 hours</option>
+              <option value="180">3 hours</option>
+              <option value="" selected>Unlimited</option>
             </select>
           </label>
           <div class="field year-range">
@@ -310,13 +318,14 @@
           unwatched_only: $("unwatched").checked,
           // The right end is open-ended: "Present" has no upper bound.
           min_year: minYear,
-          max_year: maxYear === THIS_YEAR ? null : maxYear
+          max_year: maxYear === THIS_YEAR ? null : maxYear,
+          max_runtime: $("max-runtime").value ? Number($("max-runtime").value) : null
         };
         const data = await readResponse(await fetch("/api/recommend", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request)
         }));
         showPicks(data);
-        setStatus("pick-status", "");
+        setStatus("pick-status", data.picks.length ? "" : "No picks fit that runtime. Try a longer limit.");
       } catch (error) {
         setStatus("pick-status", error.message || "Could not get recommendations.", true);
       } finally {
