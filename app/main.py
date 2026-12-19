@@ -1,17 +1,19 @@
+import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from app import db, omdb, posters, recommender, watchmode
 
 logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_WATCH_LATER_METADATA_BYTES = 20 * 1024
 # Dropdown runtime (minutes) -> hard limit in minutes sent to Gemini and enforced against TMDB.
 RUNTIME_LIMITS = {90: 105, 120: 130, 180: 185}
 
@@ -51,6 +53,30 @@ class RecommendationRequest(BaseModel):
         return self
 
 
+class WatchLaterRequest(BaseModel):
+    letterboxd_uri: str = Field(min_length=1, max_length=500)
+    title: str = Field(min_length=1, max_length=300)
+    year: int | None = Field(default=None, ge=1, le=9999)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("metadata")
+    @classmethod
+    def check_metadata_size(cls, value):
+        if len(json.dumps(value, ensure_ascii=False)) > MAX_WATCH_LATER_METADATA_BYTES:
+            raise ValueError("Movie details are too large to save.")
+        return value
+
+
+def _watch_later_uri(value):
+    try:
+        uri = db.clean_uri(value)
+    except db.ImportErrorDetail as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if uri is None:
+        raise HTTPException(status_code=400, detail="A Letterboxd URI is required.")
+    return uri
+
+
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(Path(__file__).parent / "templates" / "index.html")
@@ -75,6 +101,24 @@ def health():
 @app.get("/api/stats")
 def stats():
     return db.get_stats()
+
+
+@app.get("/api/watch-later")
+def watch_later():
+    return {"items": db.list_watch_later()}
+
+
+@app.post("/api/watch-later")
+def toggle_watch_later(request: WatchLaterRequest):
+    uri = _watch_later_uri(request.letterboxd_uri)
+    saved = db.toggle_watch_later(uri, request.title, request.year, request.metadata)
+    return {"saved": saved, "letterboxd_uri": uri}
+
+
+@app.delete("/api/watch-later/{letterboxd_uri:path}")
+def remove_watch_later(letterboxd_uri: str):
+    db.remove_watch_later(_watch_later_uri(letterboxd_uri))
+    return {"saved": False}
 
 
 @app.post("/api/import")

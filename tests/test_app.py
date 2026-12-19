@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import quote
 
 import httpx
 from fastapi.testclient import TestClient
@@ -104,6 +105,22 @@ class AppTests(unittest.TestCase):
         redirect = self.client.get("/favicon.ico", follow_redirects=False)
         self.assertEqual((redirect.status_code, redirect.headers["location"]), (301, "/favicon.svg"))
         self.assertIn('href="/favicon.svg"', self.client.get("/").text)
+
+    def test_watch_later_survives_reimport_and_toggles(self):
+        self.import_sample()
+        uri = "https://boxd.it/b"
+        body = {"letterboxd_uri": uri, "title": "Beta", "year": 1985, "metadata": {"why_it_fits": "Fits."}}
+        self.assertEqual(self.client.post("/api/watch-later", json=body).json(), {"saved": True, "letterboxd_uri": uri})
+        self.import_sample()
+        items = self.client.get("/api/watch-later").json()["items"]
+        self.assertEqual([(item["title"], item["why_it_fits"]) for item in items], [("Beta", "Fits.")])
+        self.assertEqual(self.client.post("/api/watch-later", json=body).json()["saved"], False)
+        self.assertEqual(self.client.get("/api/watch-later").json()["items"], [])
+        self.client.post("/api/watch-later", json=body)
+        self.assertEqual(self.client.delete("/api/watch-later/" + quote(uri, safe="")).json(), {"saved": False})
+        self.assertEqual(self.client.get("/api/watch-later").json()["items"], [])
+        invalid = {"letterboxd_uri": "ftp://example.com/x", "title": "X"}
+        self.assertEqual(self.client.post("/api/watch-later", json=invalid).status_code, 400)
 
     def test_failed_import_preserves_previous_data_and_optional_files_clear(self):
         before = self.import_sample()["stats"]

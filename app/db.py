@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import os
 import re
 import sqlite3
@@ -52,6 +53,13 @@ def init_db():
                 physical INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS watch_later (
+                letterboxd_uri TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                year INTEGER,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                added_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS tmdb_cache (
                 title TEXT NOT NULL,
                 year INTEGER NOT NULL,
@@ -293,6 +301,37 @@ def get_all_movies():
             "SELECT title, year, letterboxd_uri, watched, physical, watchlist FROM movies WHERE year IS NOT NULL"
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+def list_watch_later():
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT letterboxd_uri, title, year, metadata_json, added_at FROM watch_later ORDER BY added_at DESC"
+        ).fetchall()
+    # Saved picks keep their details so the list renders without calling Gemini again.
+    return [
+        {**json.loads(row["metadata_json"]), "letterboxd_uri": row["letterboxd_uri"],
+         "title": row["title"], "year": row["year"], "added_at": row["added_at"]}
+        for row in rows
+    ]
+
+
+def toggle_watch_later(letterboxd_uri, title, year, metadata):
+    """Remove the film if it is saved, otherwise save it. Returns True when the film is now saved."""
+    with connect() as connection:
+        if connection.execute("DELETE FROM watch_later WHERE letterboxd_uri = ?", (letterboxd_uri,)).rowcount:
+            return False
+        connection.execute(
+            "INSERT INTO watch_later (letterboxd_uri, title, year, metadata_json, added_at) VALUES (?, ?, ?, ?, ?)",
+            (letterboxd_uri, title, year, json.dumps(metadata, ensure_ascii=False),
+             datetime.now(timezone.utc).isoformat()),
+        )
+        return True
+
+
+def remove_watch_later(letterboxd_uri):
+    with connect() as connection:
+        connection.execute("DELETE FROM watch_later WHERE letterboxd_uri = ?", (letterboxd_uri,))
 
 
 def get_taste():

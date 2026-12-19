@@ -22,17 +22,25 @@
     .drop-zone.dragging { outline: 2px dashed #c1a8ff; outline-offset: 10px; border-radius: 8px; }
     .status { min-height: 1.5em; margin: 12px 0 0; font-size: .85rem; color: #b6b3c5; }
     .error { color: #ff9aab !important; }
-    .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin: 30px 0 12px; }
+    .stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin: 30px 0 12px; }
     .stat, .panel, .card { border: 1px solid #302f3c; background: #1b1b25; border-radius: 16px; }
     .stat { padding: 19px; min-height: 103px; }
     .stat strong { display: block; font-size: 1.8rem; letter-spacing: -.04em; }
     .stat span { display: block; color: #aaa8b8; font-size: .8rem; margin-top: 5px; }
+    .stat.progress { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 14px 19px; text-align: center; }
+    .donut { --pct: 0; position: relative; width: 60px; height: 60px; border-radius: 50%; background: conic-gradient(#c4a9ff calc(var(--pct) * 1%), #2c2a38 0); display: grid; place-items: center; }
+    .donut::before { content: ""; position: absolute; inset: 7px; border-radius: 50%; background: #1b1b25; }
+    .donut span { position: relative; margin: 0; color: #f3f2f6; font-size: .82rem; font-weight: 800; }
+    .stat.progress span.progress-label { margin-top: 7px; font-size: .75rem; }
     .last-import { color: #888697; font-size: .8rem; margin: 0 0 30px; }
     .panel { padding: 26px; }
     h2 { font-size: 1.2rem; letter-spacing: -.02em; margin: 0 0 6px; }
     .hint { margin: 0; font-size: .86rem; line-height: 1.5; color: #a4a2b3; }
     .filters { display: flex; flex-wrap: wrap; gap: 10px; margin: 22px 0; }
     .toggle { display: inline-flex; gap: 8px; align-items: center; padding: 9px 11px; background: #262631; border: 1px solid #3b3948; border-radius: 9px; font-size: .83rem; }
+    .saved-toggle { margin-left: auto; padding: 9px 13px; background: #262631; color: #f3f2f6; border: 1px solid #3b3948; border-radius: 9px; font-size: .83rem; font-weight: 700; }
+    .saved-toggle:hover { background: #33303f; }
+    .saved-toggle[aria-pressed=true] { background: #c4a9ff; border-color: #c4a9ff; color: #1c132d; }
     input[type=checkbox] { accent-color: #bba1ff; width: 15px; height: 15px; margin: 0; }
     .fields { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 12px; }
     label.field { display: block; color: #c2bfce; font-size: .8rem; font-weight: 650; }
@@ -73,6 +81,11 @@
     .card p { color: #d0cdda; font-size: .9rem; line-height: 1.55; margin: 16px 0 0; }
     .card .note { color: #bdacd7; border-left: 2px solid #7f689e; padding-left: 10px; }
     .card a { color: #cbb2ff; font-size: .82rem; font-weight: 700; margin-top: auto; padding-top: 20px; }
+    .card-actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; width: 100%; margin-top: auto; padding-top: 20px; }
+    .card-actions a { margin: 0; padding: 0; }
+    .save { padding: 7px 11px; background: #262631; color: #e9e4ff; border: 1px solid #3b3948; border-radius: 9px; font-size: .8rem; font-weight: 700; }
+    .save:hover { background: #33303f; }
+    .save[aria-pressed=true] { background: #383044; border-color: #7f689e; color: #ddcaff; }
     @media (max-width: 850px) { .stats { grid-template-columns: repeat(3, 1fr); } }
     @media (max-width: 560px) {
       .wrap { padding: 30px 16px 60px; }
@@ -108,6 +121,10 @@
       <div class="stat"><strong id="watchlist_count">—</strong><span>On watchlist</span></div>
       <div class="stat"><strong id="physical_count">—</strong><span>Physical collection</span></div>
       <div class="stat"><strong id="unwatched_physical_count">—</strong><span>Unwatched physical</span></div>
+      <div class="stat progress">
+        <div class="donut" id="physical-donut" role="img" aria-label="Physical collection watched"><span id="physical-percent">—</span></div>
+        <span class="progress-label" id="physical-progress">Physical watched</span>
+      </div>
     </section>
     <p class="last-import" id="last-import">Last imported: never</p>
 
@@ -119,6 +136,7 @@
           <label class="toggle"><input type="checkbox" id="physical"> Physical collection only</label>
           <label class="toggle"><input type="checkbox" id="watchlist"> Watchlist only</label>
           <label class="toggle"><input type="checkbox" id="unwatched" checked> Unwatched only</label>
+          <button type="button" class="saved-toggle" id="watch-later-toggle" aria-pressed="false">Watch later (0)</button>
         </div>
         <div class="fields">
           <label class="field mode">Mode
@@ -179,6 +197,12 @@
       for (const key of ["total_watched", "total_rated", "watchlist_count", "physical_count", "unwatched_physical_count"]) {
         $(key).textContent = stats[key].toLocaleString();
       }
+      const physical = stats.physical_count;
+      const watchedPhysical = physical - stats.unwatched_physical_count;
+      const percent = physical ? Math.round(watchedPhysical / physical * 100) : 0;
+      $("physical-donut").style.setProperty("--pct", percent);
+      $("physical-percent").textContent = percent + "%";
+      $("physical-progress").textContent = `${watchedPhysical.toLocaleString()} / ${physical.toLocaleString()} watched`;
       $("last-import").textContent = "Last imported: " + (stats.last_imported ? new Date(stats.last_imported).toLocaleString() : "never");
     }
     async function upload(file) {
@@ -196,7 +220,7 @@
         let message = `Import complete: ${rows.watched} watched, ${rows.ratings} ratings, ${rows.watchlist} watchlist, ${rows.physical} physical rows.`;
         if (missing.length) message += " Optional files not found: " + missing.join(", ") + ".";
         setStatus("upload-status", message);
-        $("results").hidden = true;
+        setWatchLaterView(false);
       } catch (error) {
         setStatus("upload-status", error.message || "Import failed.", true);
       } finally {
@@ -259,10 +283,13 @@
       const rest = minutes % 60;
       return hours ? `${hours}h ${rest}m` : `${rest}m`;
     }
-    function showPicks(data) {
+    let savedUris = new Set();
+    let watchLaterItems = [];
+    let showingWatchLater = false;
+    function renderCards(picks) {
       const cards = $("cards");
       cards.replaceChildren();
-      for (const pick of data.picks) {
+      for (const pick of picks) {
         const card = element("article", "", "card");
         let poster;
         if (pick.poster_url) {
@@ -291,22 +318,87 @@
         card.append(element("p", pick.why_it_fits));
         if (pick.gap_or_pairing_note) card.append(element("p", pick.gap_or_pairing_note, "note"));
         if (pick.letterboxd_uri) {
+          const actions = element("div", "", "card-actions");
           const link = element("a", "View on Letterboxd ↗");
           link.href = pick.letterboxd_uri;
           link.target = "_blank";
           link.rel = "noopener noreferrer";
-          card.append(link);
+          actions.append(link, saveButton(pick));
+          card.append(actions);
         }
         cards.append(card);
       }
+    }
+    function setSaveState(button, saved) {
+      button.textContent = saved ? "✓ Saved" : "+ Watch later";
+      button.setAttribute("aria-pressed", String(saved));
+    }
+    function saveButton(pick) {
+      const button = element("button", "", "save");
+      button.type = "button";
+      setSaveState(button, savedUris.has(pick.letterboxd_uri));
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          const body = await readResponse(await fetch("/api/watch-later", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ letterboxd_uri: pick.letterboxd_uri, title: pick.title, year: pick.year, metadata: pick })
+          }));
+          await loadWatchLater();
+          if (showingWatchLater) showWatchLater();
+          else setSaveState(button, body.saved);
+        } catch (error) {
+          setStatus("pick-status", error.message || "Could not update Watch later.", true);
+        } finally {
+          button.disabled = false;
+        }
+      });
+      return button;
+    }
+    async function loadWatchLater() {
+      const data = await readResponse(await fetch("/api/watch-later"));
+      watchLaterItems = data.items;
+      savedUris = new Set(data.items.map(item => item.letterboxd_uri));
+      $("watch-later-toggle").textContent = `Watch later (${watchLaterItems.length})`;
+    }
+    function showPicks(data) {
+      showingWatchLater = false;
+      $("watch-later-toggle").setAttribute("aria-pressed", "false");
+      $("results-title").textContent = "Your picks";
+      renderCards(data.picks);
       $("tier").textContent = data.tier + " tier";
       $("results").hidden = false;
     }
+    function showWatchLater() {
+      renderCards(watchLaterItems);
+      $("results-title").textContent = "Watch later";
+      $("tier").textContent = `${watchLaterItems.length} saved`;
+      $("results").hidden = false;
+      setStatus("pick-status", watchLaterItems.length ? "" : "Nothing saved yet. Use + Watch later on a pick to keep it here.");
+    }
+    function setWatchLaterView(on) {
+      showingWatchLater = on;
+      $("watch-later-toggle").setAttribute("aria-pressed", String(on));
+      if (on) showWatchLater();
+      else {
+        $("results").hidden = true;
+        setStatus("pick-status", "");
+      }
+    }
+    $("watch-later-toggle").addEventListener("click", async () => {
+      try {
+        if (!showingWatchLater) await loadWatchLater();
+        setWatchLaterView(!showingWatchLater);
+      } catch (error) {
+        setStatus("pick-status", error.message || "Could not load Watch later.", true);
+      }
+    });
     $("pick-form").addEventListener("submit", async event => {
       event.preventDefault();
       const button = $("pick-button");
       button.disabled = true;
       button.innerHTML = '<span class="spinner" aria-hidden="true"></span> Finding your picks';
+      setWatchLaterView(false);
       setStatus("pick-status", "Searching your collection…");
       $("results").hidden = true;
       try {
@@ -334,6 +426,7 @@
       }
     });
     fetch("/api/stats").then(readResponse).then(showStats).catch(error => setStatus("upload-status", error.message || "Could not load collection stats.", true));
+    loadWatchLater().catch(error => setStatus("pick-status", error.message || "Could not load Watch later.", true));
   </script>
 </body>
 </html>
