@@ -303,6 +303,12 @@ def get_all_movies():
         return [dict(row) for row in rows]
 
 
+def get_watched_history():
+    with connect() as connection:
+        rows = connection.execute("SELECT title, year FROM movies WHERE watched = 1").fetchall()
+        return [dict(row) for row in rows]
+
+
 def list_watch_later():
     with connect() as connection:
         rows = connection.execute(

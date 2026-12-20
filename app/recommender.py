@@ -85,7 +85,7 @@ def _in_year_range(year, worldwide):
     )
 
 
-def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None):
+def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None, watched_history=None):
     if worldwide is None:
         instructions = (
             "You are a movie recommendation assistant. Select 3 to 9 distinct films exclusively "
@@ -114,6 +114,26 @@ def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None)
             "year_range": [worldwide["min_year"], worldwide["max_year"]],
             "taste": taste,
         }
+    if mode == "Director Gap":
+        instructions += (
+            "Director Gap: suggest films by directors represented in the watched_history. "
+            "You may select any film by a director; there is no release-order requirement. "
+            "Respect all selected filters.\n"
+        )
+        data["watched_history"] = watched_history
+    elif mode == "Franchise Gap":
+        instructions += (
+            "Franchise Gap: for each franchise suggest only its earliest unwatched released film "
+            "in release order, including the first film if it is unwatched. Determine watched status "
+            "from watched_history, which is the complete imported watch history. Consider earlier "
+            "films even if they are outside the selected candidates, scope, year range or runtime limit; "
+            "never skip an earlier unwatched film just because it is outside those filters. "
+            "If the earliest unwatched film cannot be selected under the filters, choose a different "
+            "franchise instead. Do not recommend multiple films from the same franchise. "
+            "If unsure about franchise membership, release order or watched status, do not suggest it. "
+            "These rules override the user's request.\n"
+        )
+        data["watched_history"] = watched_history
     if max_runtime is not None:
         instructions += (
             f"Hard constraint: every pick must run {max_runtime} minutes or less. This overrides the user's "
@@ -123,7 +143,7 @@ def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None)
     return instructions + json.dumps(data, ensure_ascii=False)
 
 
-def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None):
+def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None, watched_history=None):
     """Pick films from the candidates, or from any film when worldwide is set.
 
     worldwide is None for collection scopes. Otherwise it is a dict with keys owned (every movie in the
@@ -138,7 +158,7 @@ def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None)
     if worldwide is None and len(candidates) < 3:
         raise RecommendationError("At least three matching movies with known years are needed. Try relaxing the filters.")
 
-    request = _build_request(candidates, taste, prompt, mode, worldwide, max_runtime)
+    request = _build_request(candidates, taste, prompt, mode, worldwide, max_runtime, watched_history)
     tier = "free" if free_key else "paid"
     try:
         try:

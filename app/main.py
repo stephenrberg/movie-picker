@@ -38,7 +38,10 @@ app = FastAPI(title="Movie Picker", lifespan=lifespan)
 
 class RecommendationRequest(BaseModel):
     prompt: str = Field(default="", max_length=2000)
-    mode: Literal["Mood / Vibe Pick", "Director / Franchise Gap", "Double Feature Pairing"] = "Mood / Vibe Pick"
+    mode: Literal[
+        "Mood / Vibe Pick", "Director Gap", "Franchise Gap",
+        "Director / Franchise Gap", "Double Feature Pairing",
+    ] = "Mood / Vibe Pick"
     physical_only: bool = False
     watchlist_only: bool = False
     unwatched_only: bool = True
@@ -139,7 +142,7 @@ async def import_movies(file: Annotated[UploadFile, File()]):
 
 @app.post("/api/recommend")
 def recommend(request: RecommendationRequest):
-    unwatched = request.unwatched_only
+    unwatched = request.unwatched_only or request.mode == "Franchise Gap"
     # The dropdown shows the nominal length; the hard limit is a little looser so shorter films aren't dropped.
     max_runtime = RUNTIME_LIMITS.get(request.max_runtime)
     # With neither collection box ticked, picks can come from any film in the world.
@@ -158,8 +161,9 @@ def recommend(request: RecommendationRequest):
         }
         worldwide["excluded"] = [movie for movie in worldwide["owned"] if movie["watched"]] if unwatched else []
     try:
+        watched_history = db.get_watched_history() if request.mode in ("Director Gap", "Franchise Gap") else None
         result = recommender.recommend(
-            candidates, db.get_taste(), request.prompt, request.mode, worldwide, max_runtime,
+            candidates, db.get_taste(), request.prompt, request.mode, worldwide, max_runtime, watched_history,
         )
     except recommender.RecommendationError as exc:
         logger.warning("Recommendation failed: %s", exc)

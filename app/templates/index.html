@@ -19,6 +19,7 @@
     .subtitle { color: #aaa9b9; margin: 12px 0 0; line-height: 1.5; }
     .upload { background: #25232f; border: 1px solid #494456; color: #f4efff; border-radius: 12px; padding: 13px 18px; font-weight: 700; white-space: nowrap; }
     .upload:hover, .upload:focus-visible { background: #33303f; }
+    .upload-age { color: #aaa8b8; font-size: .8rem; margin: 8px 0 0; }
     .drop-zone.dragging { outline: 2px dashed #c1a8ff; outline-offset: 10px; border-radius: 8px; }
     .status { min-height: 1.5em; margin: 12px 0 0; font-size: .85rem; color: #b6b3c5; }
     .error { color: #ff9aab !important; }
@@ -110,6 +111,7 @@
         <div>
           <input type="file" id="file" accept=".zip,application/zip" hidden>
           <button type="button" class="upload" id="upload">↑ &nbsp;Upload Letterboxd ZIP</button>
+          <p class="upload-age" id="upload-age">Checking last upload…</p>
         </div>
       </div>
       <p class="status" id="upload-status" role="status">Drop a Letterboxd export here, or choose a ZIP to get started.</p>
@@ -142,7 +144,8 @@
           <label class="field mode">Mode
             <select id="mode">
               <option>Mood / Vibe Pick</option>
-              <option>Director / Franchise Gap</option>
+              <option>Director Gap</option>
+              <option>Franchise Gap</option>
               <option>Double Feature Pairing</option>
             </select>
           </label>
@@ -193,6 +196,23 @@
       }
       return body;
     }
+    let lastImported = null;
+    function showUploadAge() {
+      const label = $("upload-age");
+      if (!lastImported) {
+        label.textContent = "Last uploaded: never";
+        label.removeAttribute("title");
+        return;
+      }
+      const elapsed = Date.now() - lastImported.getTime();
+      const day = 24 * 60 * 60 * 1000;
+      label.textContent = `Last uploaded: ${lastImported.toLocaleDateString()}`;
+      if (elapsed > day) {
+        const days = Math.floor(elapsed / day);
+        label.textContent += ` (${days} ${days === 1 ? "day" : "days"} old)`;
+      }
+      label.title = lastImported.toLocaleString();
+    }
     function showStats(stats) {
       for (const key of ["total_watched", "total_rated", "watchlist_count", "physical_count", "unwatched_physical_count"]) {
         $(key).textContent = stats[key].toLocaleString();
@@ -204,7 +224,10 @@
       $("physical-percent").textContent = percent + "%";
       $("physical-progress").textContent = `${watchedPhysical.toLocaleString()} / ${physical.toLocaleString()} watched`;
       $("last-import").textContent = "Last imported: " + (stats.last_imported ? new Date(stats.last_imported).toLocaleString() : "never");
+      lastImported = stats.last_imported ? new Date(stats.last_imported) : null;
+      showUploadAge();
     }
+    setInterval(() => { if (lastImported) showUploadAge(); }, 60000);
     async function upload(file) {
       if (!file) return;
       const button = $("upload");
@@ -425,7 +448,10 @@
         button.textContent = "Pick movies ✦";
       }
     });
-    fetch("/api/stats").then(readResponse).then(showStats).catch(error => setStatus("upload-status", error.message || "Could not load collection stats.", true));
+    fetch("/api/stats").then(readResponse).then(showStats).catch(error => {
+      $("upload-age").textContent = "Last upload: unavailable";
+      setStatus("upload-status", error.message || "Could not load collection stats.", true);
+    });
     loadWatchLater().catch(error => setStatus("pick-status", error.message || "Could not load Watch later.", true));
   </script>
 </body>
