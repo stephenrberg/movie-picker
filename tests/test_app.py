@@ -242,6 +242,10 @@ class AppTests(unittest.TestCase):
         self.assertEqual(data["watched_history"], [{"title": "Anaconda", "year": 1997}])
         self.assertIn("earliest unwatched", request)
         self.assertIn("outside the selected", request)
+        self.assertIn("prefer franchises with more watched films", request)
+        self.assertIn("order those picks by watched count, highest first", request)
+        self.assertIn("may also suggest franchises with no watched films", request)
+        self.assertIn("does not override the earliest-unwatched rule", request)
 
     def test_director_gap_is_distinct_and_has_watched_history(self):
         self.import_sample()

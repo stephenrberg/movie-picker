@@ -130,6 +130,11 @@ def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None,
             "never skip an earlier unwatched film just because it is outside those filters. "
             "If the earliest unwatched film cannot be selected under the filters, choose a different "
             "franchise instead. Do not recommend multiple films from the same franchise. "
+            "Prioritize franchises with at least one film in watched_history. Count distinct watched "
+            "films in each franchise and prefer franchises with more watched films; order those picks "
+            "by watched count, highest first. If there are not enough eligible started franchises, "
+            "you may also suggest franchises with no watched films. This preference does not override "
+            "the earliest-unwatched rule or the selected filters. "
             "If unsure about franchise membership, release order or watched status, do not suggest it. "
             "These rules override the user's request.\n"
         )
