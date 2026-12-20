@@ -56,6 +56,7 @@ def _details(api_key, tmdb_id):
         "director": director,
         "tmdb_rating": data.get("vote_average") or None,
         "tmdb_votes": data.get("vote_count") or None,
+        "overview": data.get("overview") or None,
     }
 
 
@@ -92,11 +93,12 @@ def _info(data):
         "director": data.get("director"),
         "tmdb_rating": data.get("tmdb_rating"),
         "tmdb_votes": data.get("tmdb_votes"),
+        "overview": data.get("overview"),
     }
 
 
 def movie_info(title, year):
-    """Return TMDB poster, runtime, genres, director and rating for a film; empty values when unavailable.
+    """Return TMDB details and synopsis for a film; empty values when unavailable.
 
     Results are cached in SQLite, including misses. Failed lookups are not cached so they can be retried.
     """
@@ -104,11 +106,14 @@ def movie_info(title, year):
     if not api_key:
         return _info({})
     data = _cached(title, year)
-    if data is None:
+    if data is None or (data and "overview" not in data):
         try:
-            data = _lookup(api_key, title, year)
+            fresh_data = _lookup(api_key, title, year)
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("TMDB lookup failed: %s", type(exc).__name__)
-            return _info({})
+            return _info(data or {})
+        if not fresh_data and data:
+            fresh_data = {**data, "overview": None}
+        data = fresh_data
         _store(title, year, data)
     return _info(data)

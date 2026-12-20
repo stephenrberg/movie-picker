@@ -304,7 +304,7 @@ class AppTests(unittest.TestCase):
         search = [{"id": 2, "poster_path": "/beta.jpg", "release_date": "1985-06-01"}]
         details = {
             "runtime": 112, "genres": ["Drama", "Comedy"], "director": "Jane Doe",
-            "tmdb_rating": 7.4, "tmdb_votes": 900,
+            "tmdb_rating": 7.4, "tmdb_votes": 900, "overview": "A movie synopsis.",
         }
         env = {"GEMINI_API_KEY_FREE": "free-key", "TMDB_API_KEY": "tmdb-key"}
         with patch.dict(os.environ, env), patch.object(recommender, "_generate", return_value=model_response(candidates)):
@@ -315,6 +315,7 @@ class AppTests(unittest.TestCase):
         pick = first["picks"][0]
         self.assertEqual(pick["poster_url"], "https://image.tmdb.org/t/p/w342/beta.jpg")
         self.assertEqual((pick["runtime"], pick["genres"], pick["director"]), (112, ["Drama", "Comedy"], "Jane Doe"))
+        self.assertEqual(pick["overview"], "A movie synopsis.")
         self.assertEqual(second["picks"][0], pick)
         self.assertEqual(tmdb.call_count, 3)
         self.assertEqual(detail_lookup.call_count, 3)
@@ -329,6 +330,37 @@ class AppTests(unittest.TestCase):
                     result = self.client.post("/api/recommend", json={}).json()
         self.assertFalse(tmdb.called)
         self.assertTrue(all(pick["poster_url"] is None for pick in result["picks"]))
+        self.assertTrue(all(pick["overview"] is None for pick in result["picks"]))
+
+    def test_tmdb_synopsis_is_read_from_details(self):
+        response = httpx.Response(200, json={"overview": "A synopsis.", "credits": {}}, request=httpx.Request("GET", "https://example.com"))
+        with patch.object(posters.httpx, "get", return_value=response):
+            self.assertEqual(posters._details("key", 1)["overview"], "A synopsis.")
+
+    def test_legacy_tmdb_cache_refreshes_and_preserves_metadata_on_failure(self):
+        posters._store("Beta", 1985, {"poster_path": "/old.jpg", "runtime": 90})
+        refreshed = {"poster_path": "/new.jpg", "runtime": 95, "overview": "New synopsis."}
+        with patch.dict(os.environ, {"TMDB_API_KEY": "tmdb-key"}), patch.object(
+            posters, "_lookup", side_effect=[httpx.ConnectError("offline"), refreshed]
+        ) as lookup:
+            first = posters.movie_info("Beta", 1985)
+            self.assertEqual(first["runtime"], 90)
+            self.assertIsNone(first["overview"])
+            second = posters.movie_info("Beta", 1985)
+            self.assertEqual(second["overview"], "New synopsis.")
+            self.assertEqual(posters.movie_info("Beta", 1985), second)
+        self.assertEqual(lookup.call_count, 2)
+
+    def test_legacy_tmdb_cache_keeps_details_when_refresh_finds_no_match(self):
+        posters._store("Beta", 1985, {"poster_path": "/old.jpg", "runtime": 90})
+        with patch.dict(os.environ, {"TMDB_API_KEY": "tmdb-key"}), patch.object(
+            posters, "_lookup", return_value={}
+        ) as lookup:
+            first = posters.movie_info("Beta", 1985)
+            self.assertEqual(first["runtime"], 90)
+            self.assertIsNone(first["overview"])
+            self.assertEqual(posters.movie_info("Beta", 1985), first)
+        self.assertEqual(lookup.call_count, 1)
 
     def test_max_runtime_drops_long_picks_and_rejects_other_values(self):
         self.import_sample()

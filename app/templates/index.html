@@ -338,6 +338,7 @@
           const list = services.map(service => `${service.name} (${labels[service.type] || service.type})`);
           card.append(element("p", "Watch in AU: " + list.join(", "), "facts"));
         }
+        if (pick.overview) card.append(element("p", "Synopsis: " + pick.overview, "synopsis"));
         card.append(element("p", pick.why_it_fits));
         if (pick.gap_or_pairing_note) card.append(element("p", pick.gap_or_pairing_note, "note"));
         if (pick.letterboxd_uri) {
