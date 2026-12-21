@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -12,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from app import db, omdb, posters, recommender, watchmode
 
 logger = logging.getLogger(__name__)
+timing_logger = logging.getLogger("uvicorn.error")
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_WATCH_LATER_METADATA_BYTES = 20 * 1024
 # Dropdown runtime (minutes) -> hard limit in minutes sent to Gemini and enforced against TMDB.
@@ -48,12 +50,20 @@ class RecommendationRequest(BaseModel):
     min_year: int | None = Field(default=None, ge=1, le=9999)
     max_year: int | None = Field(default=None, ge=1, le=9999)
     max_runtime: Literal[90, 120, 180] | None = None
+    defer_details: bool = False
 
     @model_validator(mode="after")
     def check_years(self):
         if self.min_year is not None and self.max_year is not None and self.min_year > self.max_year:
             raise ValueError("Minimum year cannot exceed maximum year.")
         return self
+
+
+class MovieDetailsRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    year: int = Field(ge=1, le=9999)
+    source: Literal["Physical Collection", "Watchlist", "Both", "Watched", "External Suggestion"]
+    max_runtime: Literal[90, 120, 180] | None = None
 
 
 class WatchLaterRequest(BaseModel):
@@ -142,6 +152,7 @@ async def import_movies(file: Annotated[UploadFile, File()]):
 
 @app.post("/api/recommend")
 def recommend(request: RecommendationRequest):
+    started = time.monotonic()
     unwatched = request.unwatched_only or request.mode == "Franchise Gap"
     # The dropdown shows the nominal length; the hard limit is a little looser so shorter films aren't dropped.
     max_runtime = RUNTIME_LIMITS.get(request.max_runtime)
@@ -166,18 +177,38 @@ def recommend(request: RecommendationRequest):
             candidates, db.get_taste(), request.prompt, request.mode, worldwide, max_runtime, watched_history,
         )
     except recommender.RecommendationError as exc:
+        timing_logger.info("Recommendation failed after %.2fs", time.monotonic() - started)
         logger.warning("Recommendation failed: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    timing_logger.info(
+        "Recommendation generated in %.2fs; candidates=%d watched_history=%d picks=%d",
+        time.monotonic() - started, len(candidates), len(watched_history or []), len(result["picks"]),
+    )
+    if request.defer_details:
+        return result
     picks = []
     for pick in result["picks"]:
-        pick.update(posters.movie_info(pick["title"], pick["year"]))
-        # Runtime comes from TMDB, so enforce the limit here; picks with unknown runtime are kept.
-        if max_runtime and pick.get("runtime") and pick["runtime"] > max_runtime:
+        details = _movie_details(pick["title"], pick["year"], pick["source"], max_runtime)
+        if not details["within_runtime"]:
             continue
-        pick.update(omdb.ratings(pick["title"], pick["year"]))
-        # Watchmode credits are limited, so skip films in the physical collection.
-        if pick["source"] not in ("Physical Collection", "Both"):
-            pick.update(watchmode.availability(pick["title"], pick["year"]))
+        pick.update(details["metadata"])
         picks.append(pick)
     result["picks"] = picks
     return result
+
+
+def _movie_details(title, year, source, max_runtime):
+    started = time.monotonic()
+    metadata = posters.movie_info(title, year)
+    within_runtime = not (max_runtime and metadata.get("runtime") and metadata["runtime"] > max_runtime)
+    if within_runtime:
+        metadata.update(omdb.ratings(title, year))
+        if source not in ("Physical Collection", "Both"):
+            metadata.update(watchmode.availability(title, year))
+    timing_logger.info("Movie details completed in %.2fs", time.monotonic() - started)
+    return {"metadata": metadata, "within_runtime": within_runtime}
+
+
+@app.post("/api/movie-details")
+def movie_details(request: MovieDetailsRequest):
+    return _movie_details(request.title, request.year, request.source, RUNTIME_LIMITS.get(request.max_runtime))

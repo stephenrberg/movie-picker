@@ -189,6 +189,9 @@
       $(id).classList.toggle("error", error);
     };
     async function readResponse(response) {
+      if (!response.ok && !(response.headers.get("content-type") || "").includes("application/json")) {
+        throw new Error(`Request failed (HTTP ${response.status}).`);
+      }
       const body = await response.json();
       if (!response.ok) {
         const detail = typeof body.detail === "string" ? body.detail : "Please check your input and try again.";
@@ -307,6 +310,7 @@
       return hours ? `${hours}h ${rest}m` : `${rest}m`;
     }
     let savedUris = new Set();
+    const pendingSaves = new Set();
     let watchLaterItems = [];
     let showingWatchLater = false;
     function renderCards(picks) {
@@ -326,7 +330,7 @@
         card.append(poster, element("span", pick.source, "badge"), element("h3", pick.title), element("span", String(pick.year), "year"));
         const facts = [];
         if (pick.runtime) facts.push(formatRuntime(pick.runtime));
-        if (pick.genres.length) facts.push(pick.genres.join(", "));
+        if (pick.genres && pick.genres.length) facts.push(pick.genres.join(", "));
         if (pick.director) facts.push("Dir. " + pick.director);
         if (pick.tmdb_rating) facts.push(`★ ${pick.tmdb_rating.toFixed(1)} TMDB`);
         if (pick.rotten_tomatoes != null) facts.push(`🍅 ${Math.round(pick.rotten_tomatoes)}%`);
@@ -357,24 +361,34 @@
       button.textContent = saved ? "✓ Saved" : "+ Watch later";
       button.setAttribute("aria-pressed", String(saved));
     }
+    function updateSaveButtons() {
+      for (const button of document.querySelectorAll(".save")) {
+        setSaveState(button, savedUris.has(button.dataset.uri));
+        button.disabled = pendingSaves.has(button.dataset.uri) || button.dataset.detailsPending === "true";
+      }
+    }
     function saveButton(pick) {
       const button = element("button", "", "save");
       button.type = "button";
+      button.dataset.uri = pick.letterboxd_uri;
+      button.dataset.detailsPending = String(!!pick.detailsPending);
       setSaveState(button, savedUris.has(pick.letterboxd_uri));
+      button.disabled = !!pick.detailsPending || pendingSaves.has(pick.letterboxd_uri);
       button.addEventListener("click", async () => {
-        button.disabled = true;
+        pendingSaves.add(pick.letterboxd_uri);
+        updateSaveButtons();
         try {
-          const body = await readResponse(await fetch("/api/watch-later", {
+          await readResponse(await fetch("/api/watch-later", {
             method: "POST", headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ letterboxd_uri: pick.letterboxd_uri, title: pick.title, year: pick.year, metadata: pick })
           }));
           await loadWatchLater();
           if (showingWatchLater) showWatchLater();
-          else setSaveState(button, body.saved);
         } catch (error) {
           setStatus("pick-status", error.message || "Could not update Watch later.", true);
         } finally {
-          button.disabled = false;
+          pendingSaves.delete(pick.letterboxd_uri);
+          updateSaveButtons();
         }
       });
       return button;
@@ -409,6 +423,39 @@
         setStatus("pick-status", "");
       }
     }
+    let recommendationRun = 0;
+    async function loadPickDetails(data, maxRuntime, run) {
+      let next = 0;
+      let failures = 0;
+      const visiblePicks = () => data.picks.filter(pick => !pick.excluded && (!maxRuntime || !pick.detailsPending));
+      async function worker() {
+        while (run === recommendationRun && next < data.picks.length) {
+          const pick = data.picks[next++];
+          try {
+            const details = await readResponse(await fetch("/api/movie-details", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: pick.title, year: pick.year, source: pick.source, max_runtime: maxRuntime })
+            }));
+            Object.assign(pick, details.metadata);
+            if (!details.within_runtime) pick.excluded = true;
+          } catch (error) {
+            failures++;
+          } finally {
+            delete pick.detailsPending;
+          }
+          if (run === recommendationRun && !showingWatchLater && !$("results").hidden) {
+            renderCards(visiblePicks());
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(3, data.picks.length) }, worker));
+      if (run !== recommendationRun || showingWatchLater || $("results").hidden) return;
+      if (failures) {
+        setStatus("pick-status", "Some movie details could not be loaded; runtimes may be unknown.", true);
+      } else {
+        setStatus("pick-status", visiblePicks().length ? "" : "No picks fit that runtime. Try a longer limit.");
+      }
+    }
     $("watch-later-toggle").addEventListener("click", async () => {
       try {
         if (!showingWatchLater) await loadWatchLater();
@@ -419,6 +466,7 @@
     });
     $("pick-form").addEventListener("submit", async event => {
       event.preventDefault();
+      const run = ++recommendationRun;
       const button = $("pick-button");
       button.disabled = true;
       button.innerHTML = '<span class="spinner" aria-hidden="true"></span> Finding your picks';
@@ -435,13 +483,16 @@
           // The right end is open-ended: "Present" has no upper bound.
           min_year: minYear,
           max_year: maxYear === THIS_YEAR ? null : maxYear,
-          max_runtime: $("max-runtime").value ? Number($("max-runtime").value) : null
+          max_runtime: $("max-runtime").value ? Number($("max-runtime").value) : null,
+          defer_details: true
         };
         const data = await readResponse(await fetch("/api/recommend", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request)
         }));
-        showPicks(data);
-        setStatus("pick-status", data.picks.length ? "" : "No picks fit that runtime. Try a longer limit.");
+        for (const pick of data.picks) pick.detailsPending = true;
+        showPicks({ ...data, picks: request.max_runtime ? [] : data.picks });
+        setStatus("pick-status", "Loading movie details…");
+        loadPickDetails(data, request.max_runtime, run);
       } catch (error) {
         setStatus("pick-status", error.message || "Could not get recommendations.", true);
       } finally {

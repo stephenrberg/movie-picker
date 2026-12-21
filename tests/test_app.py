@@ -66,6 +66,12 @@ def model_response(candidates):
     }))
 
 
+def collection_response(ids=(1, 2, 3)):
+    return SimpleNamespace(text=json.dumps({
+        "picks": [{"candidate_id": i, "why_it_fits": "A good fit."} for i in ids]
+    }))
+
+
 class AppTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -231,7 +237,7 @@ class AppTests(unittest.TestCase):
         self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
         candidates = db.get_candidates(False, True, True, 2000, None)
         with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
-            recommender, "_generate", return_value=model_response(candidates)
+            recommender, "_generate", return_value=collection_response()
         ) as generate:
             response = self.client.post("/api/recommend", json={
                 "mode": "Franchise Gap", "watchlist_only": True, "min_year": 2000,
@@ -289,6 +295,13 @@ class AppTests(unittest.TestCase):
         sent = request.call_args.args[2]
         self.assertEqual(sent["generationConfig"]["responseMimeType"], "application/json")
         self.assertIn("picks", sent["generationConfig"]["responseSchema"]["properties"])
+        with patch.object(_api_client.BaseApiClient, "request", return_value=fake_response) as request:
+            recommender._generate("test-key", "test prompt", recommender.CandidatePicks)
+        schema = request.call_args.args[2]["generationConfig"]["responseSchema"]
+        pick_schema = schema["properties"]["picks"]["items"]
+        self.assertIn("candidate_id", pick_schema["properties"])
+        self.assertIn("candidate_id", pick_schema["required"])
+        self.assertNotIn("title", pick_schema["properties"])
 
     def test_connection_errors_are_reported(self):
         self.import_sample()
@@ -297,6 +310,136 @@ class AppTests(unittest.TestCase):
                 response = self.client.post("/api/recommend", json={})
         self.assertEqual(response.status_code, 502)
         self.assertIn("Could not connect", response.json()["detail"])
+
+    def test_collection_ids_resolve_ambiguous_titles_and_restore_exact_metadata(self):
+        candidates = [
+            {"title": "Same", "year": 2000, "letterboxd_uri": "https://boxd.it/a",
+             "physical": 1, "watchlist": 0, "watched": 0},
+            {"title": "Same", "year": 2000, "letterboxd_uri": "https://boxd.it/b",
+             "physical": 0, "watchlist": 1, "watched": 0},
+            {"title": "Another", "year": 2001, "letterboxd_uri": None,
+             "physical": 1, "watchlist": 1, "watched": 0},
+        ]
+        reply = SimpleNamespace(text=json.dumps({"picks": [
+            {"candidate_id": i, "why_it_fits": "Fits"} for i in [2, 1, 3]
+        ]}))
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
+            recommender, "_generate", return_value=reply
+        ):
+            result = recommender.recommend(candidates, [], "", "Mood / Vibe Pick")
+        self.assertEqual([pick["letterboxd_uri"] for pick in result["picks"]],
+                         ["https://boxd.it/b", "https://boxd.it/a", None])
+        self.assertEqual([pick["source"] for pick in result["picks"]],
+                         ["Watchlist", "Physical Collection", "Both"])
+
+    def test_invalid_collection_id_is_retried_without_returning_an_outside_pick(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        def reply(ids):
+            return SimpleNamespace(text=json.dumps({"picks": [
+                {"candidate_id": i, "why_it_fits": "Fits"} for i in ids
+            ]}))
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
+            recommender, "_generate", side_effect=[reply([1, 2, 99]), reply([1, 2, 3])]
+        ) as generate:
+            result = recommender.recommend(candidates, [], "", "Mood / Vibe Pick")
+        self.assertEqual(generate.call_count, 2)
+        self.assertEqual([pick["title"] for pick in result["picks"]], [m["title"] for m in candidates])
+
+    def test_invalid_or_duplicate_collection_ids_fail_after_retry(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}):
+            for ids in ([1, 2, 99], [1, 1, 2], [0, 1, 2], [True, 1, 2]):
+                with self.subTest(ids=ids), patch.object(
+                    recommender, "_generate", return_value=collection_response(ids)
+                ) as generate:
+                    with self.assertRaises(recommender.RecommendationError):
+                        recommender.recommend(candidates, [], "", "Mood / Vibe Pick")
+                    self.assertEqual(generate.call_count, 2)
+
+    def test_collection_validation_retry_preserves_paid_quota_fallback(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        quota = errors.ClientError(429, {"error": {"message": "quota exceeded"}})
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key", "GEMINI_API_KEY_PAID": "paid-key"}), patch.object(
+            recommender, "_generate", side_effect=[collection_response([1, 2, 99]), quota, collection_response()]
+        ) as generate:
+            result = recommender.recommend(candidates, [], "", "Mood / Vibe Pick")
+        self.assertEqual(result["tier"], "paid")
+        self.assertEqual([call.args[0] for call in generate.call_args_list], ["free-key", "free-key", "paid-key"])
+
+    def test_collection_prompt_is_compact_and_uses_distinct_ids(self):
+        candidates = [
+            {"title": f"Film {i}", "year": 2000, "letterboxd_uri": f"https://boxd.it/{i}",
+             "physical": 1, "watchlist": i % 2, "watched": 0}
+            for i in range(600)
+        ]
+        candidates.extend([
+            {"title": "Same", "year": 2001, "letterboxd_uri": "https://boxd.it/a",
+             "physical": 1, "watchlist": 0, "watched": 1},
+            {"title": "Same", "year": 2001, "letterboxd_uri": "https://boxd.it/b",
+             "physical": 0, "watchlist": 1, "watched": 0},
+        ])
+        request = recommender._build_request(candidates, [], "", "Mood / Vibe Pick", None)
+        data = json.loads(request[request.index('{"mode"'):])
+        self.assertEqual(len(data["candidates"]), len(candidates))
+        self.assertEqual(data["candidates"][1], [2, "Film 1", 2000, "PL"])
+        self.assertEqual(data["candidates"][-2:], [
+            [601, "Same", 2001, "PW"],
+            [602, "Same", 2001, "L"],
+        ])
+        self.assertLess(len(request.encode("utf-8")), len(json.dumps(candidates).encode("utf-8")) / 2)
+        picks = recommender._resolve_candidate_picks(collection_response([602, 1, 601]), candidates).picks
+        self.assertEqual([pick.letterboxd_uri for pick in picks],
+                         ["https://boxd.it/b", "https://boxd.it/0", "https://boxd.it/a"])
+
+    def test_deferred_details_keep_recommendations_separate_and_enforce_runtime(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        env = {"GEMINI_API_KEY_FREE": "free-key"}
+        with patch.dict(os.environ, env), patch.object(
+            recommender, "_generate", return_value=collection_response()
+        ), patch.object(posters, "movie_info", return_value={"runtime": 130}) as lookup:
+            response = self.client.post("/api/recommend", json={
+                "physical_only": True, "watchlist_only": True, "defer_details": True, "max_runtime": 90,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(len(response.json()["picks"]), 3)
+            lookup.assert_not_called()
+            pick = response.json()["picks"][0]
+            details = self.client.post("/api/movie-details", json={
+                "title": pick["title"], "year": pick["year"], "source": pick["source"], "max_runtime": 90,
+            })
+        self.assertEqual(details.status_code, 200)
+        self.assertFalse(details.json()["within_runtime"])
+        self.assertEqual(details.json()["metadata"]["runtime"], 130)
+
+    def test_collection_response_restores_uris_not_sent_in_compact_prompt(self):
+        self.import_sample()
+        candidates = db.get_candidates(False, False, True, None, None)
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
+            recommender, "_generate", return_value=collection_response()
+        ):
+            response = self.client.post("/api/recommend", json={
+                "physical_only": True, "watchlist_only": True, "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            [pick["letterboxd_uri"] for pick in response.json()["picks"]],
+            [movie["letterboxd_uri"] for movie in candidates],
+        )
+
+    def test_details_preserve_unknown_runtime_and_skip_watchmode_for_physical(self):
+        with patch.object(posters, "movie_info", return_value={"runtime": None}), patch.object(
+            omdb, "ratings", return_value={}
+        ), patch.object(watchmode, "availability") as lookup:
+            response = self.client.post("/api/movie-details", json={
+                "title": "Alpha", "year": 1980, "source": "Physical Collection", "max_runtime": 90,
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["within_runtime"])
+        lookup.assert_not_called()
 
     def test_posters_come_from_tmdb_and_are_cached(self):
         self.import_sample()
