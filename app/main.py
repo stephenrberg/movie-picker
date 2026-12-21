@@ -191,7 +191,8 @@ def _import_movies(content):
 def recommend(request: RecommendationRequest):
     started = time.monotonic()
     gap_mode = request.mode == recommender.GAP_MODE
-    unwatched = request.unwatched_only or request.mode == "Franchise Gap" or gap_mode
+    franchise_mode = request.mode == "Franchise Gap"
+    unwatched = request.unwatched_only or franchise_mode or gap_mode
     # The dropdown shows the nominal length; the hard limit is a little looser so shorter films aren't dropped.
     max_runtime = RUNTIME_LIMITS.get(request.max_runtime)
     # With neither collection box ticked, picks can come from any film in the world.
@@ -217,9 +218,16 @@ def recommend(request: RecommendationRequest):
         if gap_mode:
             # Physical or watchlist scope limits suggested missing films to that scope; otherwise any film qualifies.
             gaps = recommender.build_gap_report(movies, db.load_tmdb_gap_inputs(), scope_movies=scope)
+        if franchise_mode:
+            franchise_candidates = recommender.build_franchise_candidates(
+                movies, db.load_tmdb_gap_inputs(),
+                scope_movies=candidates if scope is not None else None,
+                min_year=request.min_year, max_year=request.max_year,
+            )
+            gaps = {"franchise_candidates": franchise_candidates}
         watched_history = (
             [{"title": movie["title"], "year": movie["year"]} for movie in movies if movie["watched"]]
-            if request.mode in ("Director Gap", "Franchise Gap") else None
+            if request.mode == "Director Gap" else None
         )
     try:
         result = recommender.recommend(

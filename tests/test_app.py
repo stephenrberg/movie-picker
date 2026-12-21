@@ -75,6 +75,13 @@ def collection_response(ids=(1, 2, 3)):
     }))
 
 
+def franchise_response(franchise_ids=(), movie_ids=()):
+    return SimpleNamespace(text=json.dumps({
+        "franchise_picks": [{"candidate_id": i, "why_it_fits": "A good fit."} for i in franchise_ids],
+        "movie_picks": [{"candidate_id": i, "why_it_fits": "A good fit."} for i in movie_ids],
+    }))
+
+
 class AppTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -90,6 +97,211 @@ class AppTests(unittest.TestCase):
         response = self.client.post("/api/import", files={"file": ("export.zip", sample_export(), "application/zip")})
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    def seed_franchise_gaps(self, include_next_on_shelf=True):
+        films = [
+            ["Friday the 13th", "1980", "https://boxd.it/friday1"],
+            ["Friday the 13th Part 2", "1981", "https://boxd.it/friday2"],
+            ["Friday the 13th: The Final Chapter", "1984", "https://boxd.it/friday4"],
+            ["Friday the 13th: A New Beginning", "1985", "https://boxd.it/friday5"],
+            ["Friday the 13th Part VI", "1986", "https://boxd.it/friday6"],
+            ["Another Franchise", "1990", "https://boxd.it/other1"],
+            ["Another Franchise 2", "1991", "https://boxd.it/other2"],
+        ]
+        shelf = [film for i, film in enumerate(films) if include_next_on_shelf or i != 2]
+        shelf.append(["Spooky Standalone", "1992", "https://boxd.it/spooky"])
+        archive = export_zip({
+            "watched.csv": csv_text(HEADER, [films[i] for i in (0, 1, 3, 5)]),
+            "lists/physical-media-collection.csv": csv_text(HEADER, shelf),
+        })
+        response = self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
+        self.assertEqual(response.status_code, 200, response.text)
+        stamp = tmdb_sync._iso(tmdb_sync._now())
+        parts = []
+        for i, (title, year, _) in enumerate(films, 1):
+            db.save_tmdb_movie({"tmdb_id": i, "cache_key": db.tmdb_cache_key(title, int(year)),
+                                "title": title, "year": int(year), "collection_id": 10 if i <= 5 else 20,
+                                "updated_at": stamp, "director_ids": []})
+            parts.append({"tmdb_id": i, "title": title, "year": int(year),
+                          "release_date": f"{year}-01-01", "poster_path": None})
+        db.save_tmdb_collection({"collection_id": 10, "name": "Friday the 13th Collection",
+                                 "parts": parts[:5], "updated_at": stamp})
+        db.save_tmdb_collection({"collection_id": 20, "name": "Another Franchise Collection",
+                                 "parts": parts[5:], "updated_at": stamp})
+
+    def test_franchise_mode_passes_all_gaps_and_returns_vibe_movies(self):
+        self.seed_franchise_gaps()
+
+        def generate(key, request, schema):
+            data = json.loads(request[request.index('{"mode"'):])
+            self.assertEqual(data["user_request"], "friday the 13th collection, spooky vibes")
+            self.assertEqual({group["name"] for group in data["franchises"]},
+                             {"Friday the 13th Collection", "Another Franchise Collection"})
+            friday = next(group for group in data["franchises"] if group["name"] == "Friday the 13th Collection")
+            other = next(group for group in data["franchises"] if group["name"] == "Another Franchise Collection")
+            self.assertEqual(friday["next_movie"]["title"], "Friday the 13th: The Final Chapter")
+            movie_id = next(item[0] for item in data["candidates"] if item[1] == "Spooky Standalone")
+            return SimpleNamespace(text=json.dumps({
+                "franchise_picks": [
+                    {"candidate_id": friday["candidate_id"], "why_it_fits": "Named franchise"},
+                    {"candidate_id": other["candidate_id"], "why_it_fits": "Matches the vibe"},
+                ],
+                "movie_picks": [{"candidate_id": movie_id, "why_it_fits": "Matches the vibe"}],
+            }))
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), \
+             patch.object(recommender, "_generate", side_effect=generate):
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "physical_only": True, "defer_details": True,
+                "prompt": "friday the 13th collection, spooky vibes",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        picks = response.json()["picks"]
+        self.assertEqual([pick["title"] for pick in picks],
+                         ["Friday the 13th: The Final Chapter", "Another Franchise 2", "Spooky Standalone"])
+        self.assertIn("3/5 watched", picks[0]["gap_or_pairing_note"])
+
+    def test_franchise_mode_does_not_cap_vibe_movie_picks(self):
+        films = [[f"Film {i}", str(2000 + i), f"https://boxd.it/film{i}"] for i in range(12)]
+        archive = export_zip({
+            "watched.csv": csv_text(HEADER, []),
+            "lists/physical-media-collection.csv": csv_text(HEADER, films),
+        })
+        self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
+        result = SimpleNamespace(text=json.dumps({
+            "franchise_picks": [],
+            "movie_picks": [{"candidate_id": i, "why_it_fits": "Matches the vibe"} for i in range(1, 13)],
+        }))
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), \
+             patch.object(recommender, "_generate", return_value=result):
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "physical_only": True, "prompt": "all movies", "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(response.json()["picks"]), 12)
+
+    def test_worldwide_franchise_and_vibe_picks_are_combined_and_deduplicated(self):
+        self.seed_franchise_gaps()
+        result = SimpleNamespace(text=json.dumps({
+            "franchise_picks": [{"candidate_id": 1, "why_it_fits": "Named franchise"}],
+            "movie_picks": [
+                {"title": "Friday the 13th: The Final Chapter", "year": 1984, "why_it_fits": "Same film"},
+                {"title": "Outside Movie", "year": 2000, "why_it_fits": "Matches the vibe"},
+            ],
+        }))
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), \
+             patch.object(recommender, "_generate", return_value=result) as generate:
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "prompt": "Friday the 13th and spooky movies", "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        picks = response.json()["picks"]
+        self.assertEqual([pick["title"] for pick in picks], ["Friday the 13th: The Final Chapter", "Outside Movie"])
+        self.assertEqual([pick["source"] for pick in picks], ["Physical Collection", "External Suggestion"])
+        request = generate.call_args.args[1]
+        data = json.loads(request[request.index('{"mode"'):])
+        self.assertEqual(len(data["franchises"]), 2)
+
+    def test_worldwide_vibe_picks_reject_watched_films(self):
+        self.seed_franchise_gaps()
+        result = SimpleNamespace(text=json.dumps({
+            "franchise_picks": [],
+            "movie_picks": [{"title": "Friday the 13th", "year": 1980, "why_it_fits": "Matches"}],
+        }))
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), \
+             patch.object(recommender, "_generate", return_value=result) as generate:
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "unwatched_only": False, "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("outside the selected filters", response.json()["detail"])
+        self.assertEqual(generate.call_count, 2)
+
+    def test_franchise_prompt_selects_verified_next_film_and_progress(self):
+        self.seed_franchise_gaps()
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
+            recommender, "_generate", return_value=franchise_response(franchise_ids=(1,))
+        ) as generate:
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "physical_only": True, "prompt": "friday the 13th collection",
+                "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        picks = response.json()["picks"]
+        self.assertEqual([pick["title"] for pick in picks], ["Friday the 13th: The Final Chapter"])
+        self.assertEqual(picks[0]["gap_or_pairing_note"], "Friday the 13th Collection — 3/5 watched · 2 remaining")
+        request = generate.call_args.args[1]
+        data = json.loads(request[request.index('{"mode"'):])
+        self.assertEqual(len(data["franchises"]), 2)
+        self.assertIn("Another Franchise 2", request)
+
+    def test_franchise_next_film_outside_scope_is_not_skipped(self):
+        self.seed_franchise_gaps(include_next_on_shelf=False)
+
+        def generate(key, request, schema):
+            data = json.loads(request[request.index('{"mode"'):])
+            self.assertNotIn("Friday the 13th Collection", [group["name"] for group in data["franchises"]])
+            movie_id = next(item[0] for item in data["candidates"] if item[1] == "Spooky Standalone")
+            return franchise_response(movie_ids=(movie_id,))
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
+            recommender, "_generate", side_effect=generate
+        ):
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "physical_only": True, "prompt": "Friday the 13th",
+                "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["picks"][0]["title"], "Spooky Standalone")
+
+    def test_franchise_earliest_unwatched_outside_year_range_is_not_skipped(self):
+        self.seed_franchise_gaps()
+
+        def generate(key, request, schema):
+            data = json.loads(request[request.index('{"mode"'):])
+            self.assertNotIn("Friday the 13th Collection", [group["name"] for group in data["franchises"]])
+            return SimpleNamespace(text=json.dumps({"franchise_picks": [], "movie_picks": [
+                {"title": "New Film", "year": 1990, "why_it_fits": "A good fit."},
+            ]}))
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
+            recommender, "_generate", side_effect=generate
+        ):
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "prompt": "Friday the 13th", "min_year": 1986,
+                "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_franchise_gap_accounts_for_rss_watches(self):
+        self.seed_franchise_gaps()
+        feed = b"""<rss xmlns:letterboxd="https://letterboxd.com"><channel><item>
+          <letterboxd:filmTitle>Friday the 13th: The Final Chapter</letterboxd:filmTitle>
+          <letterboxd:filmYear>1984</letterboxd:filmYear></item></channel></rss>"""
+        rss_response = httpx.Response(200, content=feed, request=httpx.Request("GET", "https://letterboxd.com/test/rss/"))
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key", "LETTERBOXD_USERNAME": "test"}), \
+             patch.object(rss.httpx, "get", return_value=rss_response), \
+             patch.object(recommender, "_generate", return_value=franchise_response(franchise_ids=(1,))):
+            self.assertEqual(self.client.post("/api/sync-rss").json()["synced_count"], 1)
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "prompt": "Friday the 13th", "physical_only": True,
+                "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["picks"][0]["title"], "Friday the 13th Part VI")
+        self.assertIn("4/5 watched", response.json()["picks"][0]["gap_or_pairing_note"])
+
+    def test_empty_franchise_model_response_is_retried_and_reported(self):
+        self.seed_franchise_gaps()
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
+            recommender, "_generate", return_value=franchise_response()
+        ) as generate:
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "prompt": "Friday the 13th", "defer_details": True,
+            })
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("did not select", response.json()["detail"])
+        self.assertEqual(generate.call_count, 2)
 
     def test_import_stats_matching_and_filters(self):
         result = self.import_sample()
@@ -136,15 +348,17 @@ class AppTests(unittest.TestCase):
             stats = self.client.get("/api/stats").json()
             self.assertEqual((stats["total_watched"], stats["total_rated"], stats["unwatched_physical_count"]), (4, 3, 0))
             self.assertEqual((stats["watchlist_count"], stats["physical_count"]), (2, 3))
-            with patch.object(recommender, "recommend", return_value={"picks": []}) as recommend:
+            with patch.object(recommender, "recommend", return_value={"picks": []}) as recommend, \
+                 patch.object(recommender, "build_franchise_candidates",
+                              wraps=recommender.build_franchise_candidates) as build_franchises:
                 self.client.post("/api/recommend", json={"physical_only": True, "defer_details": True})
                 self.assertEqual(recommend.call_args.args[0], [])
                 self.client.post("/api/recommend", json={
                     "mode": "Franchise Gap", "unwatched_only": False, "defer_details": True,
                 })
-                worldwide = recommend.call_args.args[4]
-                self.assertEqual({film["title"] for film in worldwide["excluded"]}, {"Alpha", "Beta", "Delta", "Outside"})
-                self.assertIn({"title": "Outside", "year": 2025}, recommend.call_args.args[6])
+                franchise_movies = build_franchises.call_args.args[0]
+                self.assertEqual({film["title"] for film in franchise_movies if film["watched"]},
+                                 {"Alpha", "Beta", "Delta", "Outside"})
                 self.client.post("/api/recommend", json={"physical_only": True, "unwatched_only": False, "defer_details": True})
                 self.assertEqual([film["title"] for film in recommend.call_args.args[0]], ["Alpha", "Beta", "Delta"])
             bad = self.client.post("/api/import", files={"file": ("bad.zip", b"bad", "application/zip")})
@@ -312,56 +526,32 @@ class AppTests(unittest.TestCase):
         self.assertIn("three matching", response.json()["detail"])
 
     def test_franchise_gap_includes_full_watched_history_outside_filters(self):
-        films = [
-            ["Anaconda", "1997", "https://boxd.it/anaconda"],
-            ["Anacondas: The Hunt for the Blood Orchid", "2004", "https://boxd.it/anaconda2"],
-            ["Other", "2005", "https://boxd.it/other"],
-            ["Another", "2006", "https://boxd.it/another"],
-        ]
-        archive = export_zip({
-            "watched.csv": csv_text(HEADER, [films[0]]),
-            "watchlist.csv": csv_text(HEADER, films[1:]),
-        })
-        self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
-        candidates = db.get_candidates(False, True, True, 2000, None)
+        self.seed_franchise_gaps()
         with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
-            recommender, "_generate", return_value=collection_response()
+            recommender, "_generate", return_value=franchise_response(franchise_ids=(1,))
         ) as generate:
             response = self.client.post("/api/recommend", json={
-                "mode": "Franchise Gap", "watchlist_only": True, "min_year": 2000,
+                "mode": "Franchise Gap", "physical_only": True, "min_year": 1984,
+                "prompt": "Friday the 13th", "defer_details": True,
             })
         self.assertEqual(response.status_code, 200, response.text)
         request = generate.call_args.args[1]
         data = json.loads(request[request.index('{"mode"'):])
-        self.assertEqual(data["watched_history"], [{"title": "Anaconda", "year": 1997}])
-        self.assertIn("earliest unwatched", request)
-        self.assertIn("outside the selected", request)
-        self.assertIn("prefer franchises with more watched films", request)
-        self.assertIn("order those picks by watched count, highest first", request)
-        self.assertIn("never suggest a film from a franchise with no watched films", request)
-        self.assertIn("return only the eligible picks", request)
-        self.assertIn("does not override the earliest-unwatched rule", request)
+        self.assertNotIn("watched_history", data)
+        self.assertEqual(data["franchises"][0]["note"], "Friday the 13th Collection — 3/5 watched · 2 remaining")
+        self.assertEqual(response.json()["picks"][0]["title"], "Friday the 13th: The Final Chapter")
 
     def test_franchise_gap_accepts_fewer_than_three_started_franchise_picks(self):
-        films = [
-            ["Anaconda", "1997", "https://boxd.it/anaconda"],
-            ["Anacondas: The Hunt for the Blood Orchid", "2004", "https://boxd.it/anaconda2"],
-            ["Other", "2005", "https://boxd.it/other"],
-            ["Another", "2006", "https://boxd.it/another"],
-        ]
-        archive = export_zip({
-            "watched.csv": csv_text(HEADER, [films[0]]),
-            "watchlist.csv": csv_text(HEADER, films[1:]),
-        })
-        self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
+        self.seed_franchise_gaps(include_next_on_shelf=False)
         with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
-            recommender, "_generate", return_value=collection_response(ids=(1,))
+            recommender, "_generate", return_value=franchise_response(franchise_ids=(1,))
         ):
             response = self.client.post("/api/recommend", json={
-                "mode": "Franchise Gap", "watchlist_only": True, "min_year": 2000,
+                "mode": "Franchise Gap", "prompt": "Friday the 13th", "defer_details": True,
             })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(len(response.json()["picks"]), 1)
+        self.assertEqual(response.json()["picks"][0]["source"], "External Suggestion")
 
     def test_director_gap_is_distinct_and_has_watched_history(self):
         self.import_sample()
@@ -378,18 +568,19 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("earliest unwatched", request)
 
     def test_franchise_gap_excludes_rewatches_even_if_unwatched_filter_is_off(self):
-        self.import_sample()
-        movies = db.get_all_movies()
-        watched = next(movie for movie in movies if movie["watched"])
-        picks = [watched] + [movie for movie in movies if not movie["watched"]][:2]
+        self.seed_franchise_gaps()
         with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
-            recommender, "_generate", return_value=model_response(picks)
-        ):
+            recommender, "_generate", return_value=franchise_response(franchise_ids=(99,))
+        ) as generate:
             response = self.client.post("/api/recommend", json={
-                "mode": "Franchise Gap", "unwatched_only": False,
+                "mode": "Franchise Gap", "unwatched_only": False, "prompt": "Friday the 13th",
+                "defer_details": True,
             })
         self.assertEqual(response.status_code, 502)
         self.assertIn("outside the selected filters", response.json()["detail"])
+        request = generate.call_args.args[1]
+        data = json.loads(request[request.index('{"mode"'):])
+        self.assertIn({"title": "Friday the 13th", "year": 1980}, data["excluded"])
 
     def test_sdk_serializes_pydantic_schema_without_network(self):
         response_body = json.dumps({
@@ -412,6 +603,15 @@ class AppTests(unittest.TestCase):
         self.assertIn("candidate_id", pick_schema["properties"])
         self.assertIn("candidate_id", pick_schema["required"])
         self.assertNotIn("title", pick_schema["properties"])
+        for response_schema in (recommender.FranchiseScopedPicks, recommender.FranchiseWorldwidePicks):
+            with self.subTest(schema=response_schema.__name__), patch.object(
+                _api_client.BaseApiClient, "request", return_value=fake_response
+            ) as request:
+                recommender._generate("test-key", "test prompt", response_schema)
+                schema = request.call_args.args[2]["generationConfig"]["responseSchema"]
+                self.assertEqual(set(schema["properties"]), {"franchise_picks", "movie_picks"})
+                self.assertNotIn("maxItems", schema["properties"]["franchise_picks"])
+                self.assertNotIn("maxItems", schema["properties"]["movie_picks"])
 
     def test_connection_errors_are_reported(self):
         self.import_sample()
