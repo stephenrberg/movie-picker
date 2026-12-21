@@ -289,7 +289,7 @@ def get_candidates(physical, watchlist, unwatched, min_year, max_year):
         params.append(max_year)
     with connect() as connection:
         rows = connection.execute(
-            "SELECT title, year, letterboxd_uri, watched, physical, watchlist FROM movies WHERE "
+            "SELECT id, title, year, letterboxd_uri, watched, physical, watchlist FROM movies WHERE "
             + " AND ".join(conditions) + " ORDER BY title COLLATE NOCASE, year", params
         ).fetchall()
         return [dict(row) for row in rows]
@@ -299,6 +299,15 @@ def get_all_movies():
     with connect() as connection:
         rows = connection.execute(
             "SELECT title, year, letterboxd_uri, watched, physical, watchlist FROM movies WHERE year IS NOT NULL"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def get_rss_movies():
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT id, title, year, letterboxd_uri, watched, rating, physical, watchlist "
+            "FROM movies ORDER BY title COLLATE NOCASE, year"
         ).fetchall()
         return [dict(row) for row in rows]
 

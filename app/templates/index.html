@@ -34,6 +34,8 @@
     .donut span { position: relative; margin: 0; color: #f3f2f6; font-size: .82rem; font-weight: 800; }
     .stat.progress span.progress-label { margin-top: 7px; font-size: .75rem; }
     .last-import { color: #888697; font-size: .8rem; margin: 0 0 30px; }
+    .rss-status { display: inline-block; margin-left: 8px; padding: 4px 9px; border-radius: 999px; background: #383044; color: #ddcaff; }
+    .rss-status[hidden] { display: none; }
     .panel { padding: 26px; }
     h2 { font-size: 1.2rem; letter-spacing: -.02em; margin: 0 0 6px; }
     .hint { margin: 0; font-size: .86rem; line-height: 1.5; color: #a4a2b3; }
@@ -128,7 +130,7 @@
         <span class="progress-label" id="physical-progress">Physical watched</span>
       </div>
     </section>
-    <p class="last-import" id="last-import">Last imported: never</p>
+    <p class="last-import"><span id="last-import">Last imported: never</span><span class="rss-status" id="rss-status" role="status" hidden></span></p>
 
     <section class="panel" aria-labelledby="finder-title">
       <h2 id="finder-title">What are you in the mood for?</h2>
@@ -231,6 +233,28 @@
       showUploadAge();
     }
     setInterval(() => { if (lastImported) showUploadAge(); }, 60000);
+    async function syncRss() {
+      try {
+        const data = await readResponse(await fetch("/api/sync-rss", { method: "POST" }));
+        const status = $("rss-status");
+        status.hidden = data.status === "disabled";
+        if (data.status === "error") {
+          status.textContent = data.error;
+          status.classList.add("error");
+          return;
+        }
+        status.classList.remove("error");
+        if (data.status === "ok") {
+          status.textContent = `RSS synced: +${data.session_count} watched since export`;
+          showStats(await readResponse(await fetch("/api/stats")));
+        }
+      } catch (error) {
+        const status = $("rss-status");
+        status.hidden = false;
+        status.classList.add("error");
+        status.textContent = error.message || "Could not sync Letterboxd RSS.";
+      }
+    }
     async function upload(file) {
       if (!file) return;
       const button = $("upload");
@@ -247,6 +271,7 @@
         if (missing.length) message += " Optional files not found: " + missing.join(", ") + ".";
         setStatus("upload-status", message);
         setWatchLaterView(false);
+        await syncRss();
       } catch (error) {
         setStatus("upload-status", error.message || "Import failed.", true);
       } finally {
@@ -503,7 +528,7 @@
     fetch("/api/stats").then(readResponse).then(showStats).catch(error => {
       $("upload-age").textContent = "Last upload: unavailable";
       setStatus("upload-status", error.message || "Could not load collection stats.", true);
-    });
+    }).then(syncRss);
     loadWatchLater().catch(error => setStatus("pick-status", error.message || "Could not load Watch later.", true));
   </script>
 </body>

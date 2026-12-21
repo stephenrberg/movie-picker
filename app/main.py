@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
-from app import db, omdb, posters, recommender, watchmode
+from app import db, omdb, posters, recommender, rss, watchmode
 
 logger = logging.getLogger(__name__)
 timing_logger = logging.getLogger("uvicorn.error")
@@ -32,6 +32,7 @@ logging.getLogger("uvicorn.access").addFilter(_SkipHealthAccessLog())
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
+    rss.clear()
     yield
 
 
@@ -113,7 +114,12 @@ def health():
 
 @app.get("/api/stats")
 def stats():
-    return db.get_stats()
+    return rss.stats()
+
+
+@app.post("/api/sync-rss")
+def sync_rss():
+    return rss.sync()
 
 
 @app.get("/api/watch-later")
@@ -143,11 +149,18 @@ async def import_movies(file: Annotated[UploadFile, File()]):
         if len(content) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="ZIP upload exceeds the 20 MB limit.")
         try:
-            return await run_in_threadpool(db.import_zip, content)
+            return await run_in_threadpool(_import_movies, content)
         except db.ImportErrorDetail as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
         await file.close()
+
+
+def _import_movies(content):
+    with rss.lock:
+        result = db.import_zip(content)
+        rss.clear()
+        return result
 
 
 @app.post("/api/recommend")
@@ -159,20 +172,27 @@ def recommend(request: RecommendationRequest):
     # With neither collection box ticked, picks can come from any film in the world.
     worldwide = None
     candidates = []
-    if request.physical_only or request.watchlist_only:
-        candidates = db.get_candidates(
-            request.physical_only, request.watchlist_only, unwatched, request.min_year, request.max_year,
+    with rss.lock:
+        movies = rss.overlay_movies(db.get_rss_movies())
+        if request.physical_only or request.watchlist_only:
+            candidates = rss.overlay_movies(db.get_candidates(
+                request.physical_only, request.watchlist_only, False, request.min_year, request.max_year,
+            ), include_external=False)
+            if unwatched:
+                candidates = [movie for movie in candidates if not movie["watched"]]
+        else:
+            worldwide = {
+                "owned": [movie for movie in movies if movie["year"] is not None],
+                "exclude_watched": unwatched,
+                "min_year": request.min_year,
+                "max_year": request.max_year,
+            }
+            worldwide["excluded"] = [movie for movie in worldwide["owned"] if movie["watched"]] if unwatched else []
+        watched_history = (
+            [{"title": movie["title"], "year": movie["year"]} for movie in movies if movie["watched"]]
+            if request.mode in ("Director Gap", "Franchise Gap") else None
         )
-    else:
-        worldwide = {
-            "owned": db.get_all_movies(),
-            "exclude_watched": unwatched,
-            "min_year": request.min_year,
-            "max_year": request.max_year,
-        }
-        worldwide["excluded"] = [movie for movie in worldwide["owned"] if movie["watched"]] if unwatched else []
     try:
-        watched_history = db.get_watched_history() if request.mode in ("Director Gap", "Franchise Gap") else None
         result = recommender.recommend(
             candidates, db.get_taste(), request.prompt, request.mode, worldwide, max_runtime, watched_history,
         )

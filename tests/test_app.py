@@ -15,7 +15,7 @@ import httpx
 from fastapi.testclient import TestClient
 from google.genai import _api_client, errors
 
-from app import db, omdb, posters, recommender, watchmode
+from app import db, omdb, posters, recommender, rss, watchmode
 from app.main import app
 
 
@@ -103,6 +103,91 @@ class AppTests(unittest.TestCase):
         self.assertEqual([film["title"] for film in db.get_candidates(False, True, True, None, None)], ["Beta", "Gamma"])
         self.assertEqual(self.client.get("/health").json(), {"status": "ok"})
         self.assertEqual(self.client.get("/api/stats").json(), result["stats"])
+
+    def test_rss_sync_stats_recommendations_and_reimport(self):
+        self.import_sample()
+        feed = b"""<rss xmlns:letterboxd="https://letterboxd.com"><channel>
+          <item><letterboxd:filmTitle> BETA </letterboxd:filmTitle><letterboxd:filmYear>1985</letterboxd:filmYear>
+            <letterboxd:watchedDate>2026-12-20</letterboxd:watchedDate></item>
+          <item><letterboxd:filmTitle>Beta</letterboxd:filmTitle><letterboxd:filmYear>1985</letterboxd:filmYear>
+            <letterboxd:memberRating>4.5</letterboxd:memberRating></item>
+          <item><letterboxd:filmTitle>Different title</letterboxd:filmTitle><letterboxd:filmYear>2000</letterboxd:filmYear>
+            <link>https://letterboxd.com/user/film/delta/</link><guid>https://boxd.it/d/</guid></item>
+          <item><letterboxd:filmTitle>Outside</letterboxd:filmTitle><letterboxd:filmYear>2025</letterboxd:filmYear>
+            <letterboxd:memberRating>3</letterboxd:memberRating></item>
+          <item><letterboxd:filmTitle>Alpha</letterboxd:filmTitle><letterboxd:filmYear>1980</letterboxd:filmYear></item>
+          <item><title>A list, not a film</title></item>
+        </channel></rss>"""
+        response = httpx.Response(200, content=feed, request=httpx.Request("GET", "https://letterboxd.com/test/rss/"))
+        with patch.dict(os.environ, {"LETTERBOXD_USERNAME": "test"}), patch.object(rss.httpx, "get", return_value=response) as get:
+            result = self.client.post("/api/sync-rss").json()
+            self.assertEqual((result["status"], result["synced_count"], result["session_count"]), ("ok", 3, 3))
+            self.assertEqual(result["rss_films"][0], {
+                "title": "BETA", "year": 1985, "rating": 4.5,
+                "watched_date": "2026-12-20", "in_physical_collection": True,
+            })
+            self.assertTrue(result["rss_films"][1]["in_physical_collection"])
+            self.assertFalse(result["rss_films"][2]["in_physical_collection"])
+            self.assertEqual(get.call_args.kwargs["timeout"], 8)
+            self.assertEqual(self.client.post("/api/sync-rss").json()["synced_count"], 0)
+            stats = self.client.get("/api/stats").json()
+            self.assertEqual((stats["total_watched"], stats["total_rated"], stats["unwatched_physical_count"]), (4, 3, 0))
+            self.assertEqual((stats["watchlist_count"], stats["physical_count"]), (2, 3))
+            with patch.object(recommender, "recommend", return_value={"picks": []}) as recommend:
+                self.client.post("/api/recommend", json={"physical_only": True, "defer_details": True})
+                self.assertEqual(recommend.call_args.args[0], [])
+                self.client.post("/api/recommend", json={
+                    "mode": "Franchise Gap", "unwatched_only": False, "defer_details": True,
+                })
+                worldwide = recommend.call_args.args[4]
+                self.assertEqual({film["title"] for film in worldwide["excluded"]}, {"Alpha", "Beta", "Delta", "Outside"})
+                self.assertIn({"title": "Outside", "year": 2025}, recommend.call_args.args[6])
+                self.client.post("/api/recommend", json={"physical_only": True, "unwatched_only": False, "defer_details": True})
+                self.assertEqual([film["title"] for film in recommend.call_args.args[0]], ["Alpha", "Beta", "Delta"])
+            bad = self.client.post("/api/import", files={"file": ("bad.zip", b"bad", "application/zip")})
+            self.assertEqual(bad.status_code, 400)
+            self.assertEqual(self.client.get("/api/stats").json()["total_watched"], 4)
+            self.import_sample()
+            self.assertEqual(self.client.get("/api/stats").json()["total_watched"], 1)
+            self.assertEqual(self.client.post("/api/sync-rss").json()["synced_count"], 3)
+
+    def test_rss_disabled_and_failures_preserve_session(self):
+        self.import_sample()
+        with patch.dict(os.environ, {"LETTERBOXD_USERNAME": ""}), patch.object(rss.httpx, "get") as get:
+            self.assertEqual(self.client.post("/api/sync-rss").json()["status"], "disabled")
+            get.assert_not_called()
+        feed = b'<rss xmlns:letterboxd="https://letterboxd.com"><channel><item><letterboxd:filmTitle>Beta</letterboxd:filmTitle><letterboxd:filmYear>1985</letterboxd:filmYear></item></channel></rss>'
+        response = httpx.Response(200, content=feed, request=httpx.Request("GET", "https://letterboxd.com/test/rss/"))
+        with patch.dict(os.environ, {"LETTERBOXD_USERNAME": "test"}):
+            with patch.object(rss.httpx, "get", return_value=response):
+                self.assertEqual(self.client.post("/api/sync-rss").json()["synced_count"], 1)
+            with patch.object(rss.httpx, "get", side_effect=httpx.ConnectError("offline")):
+                self.assertEqual(self.client.post("/api/sync-rss").json()["status"], "error")
+            with patch.object(rss.httpx, "get", return_value=httpx.Response(200, content=b"<rss", request=response.request)):
+                self.assertEqual(self.client.post("/api/sync-rss").json()["status"], "error")
+            self.assertEqual(self.client.get("/api/stats").json()["total_watched"], 2)
+
+    def test_rss_does_not_double_count_imported_ratings_or_watches(self):
+        archive = export_zip({
+            "watched.csv": csv_text(HEADER, [FILMS[0]]),
+            "ratings.csv": csv_text(HEADER + ["Rating"], [FILMS[1] + ["4"]]),
+            "watchlist.csv": csv_text(HEADER, [FILMS[1]]),
+        })
+        self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
+        feed = b'<rss xmlns:letterboxd="https://letterboxd.com"><channel><item><letterboxd:filmTitle>Beta</letterboxd:filmTitle><letterboxd:filmYear>1985</letterboxd:filmYear><letterboxd:memberRating>4</letterboxd:memberRating></item></channel></rss>'
+        response = httpx.Response(200, content=feed, request=httpx.Request("GET", "https://letterboxd.com/test/rss/"))
+        with patch.dict(os.environ, {"LETTERBOXD_USERNAME": "test"}), patch.object(rss.httpx, "get", return_value=response):
+            self.assertEqual(self.client.post("/api/sync-rss").json()["synced_count"], 1)
+            stats = self.client.get("/api/stats").json()
+            self.assertEqual((stats["total_watched"], stats["total_rated"]), (2, 1))
+            refreshed = export_zip({
+                "watched.csv": csv_text(HEADER, [FILMS[0], FILMS[1]]),
+                "ratings.csv": csv_text(HEADER + ["Rating"], [FILMS[1] + ["4"]]),
+            })
+            self.client.post("/api/import", files={"file": ("export.zip", refreshed, "application/zip")})
+            self.assertEqual(self.client.post("/api/sync-rss").json()["synced_count"], 0)
+            stats = self.client.get("/api/stats").json()
+            self.assertEqual((stats["total_watched"], stats["total_rated"]), (2, 1))
 
     def test_favicon_served_and_linked(self):
         response = self.client.get("/favicon.svg")
