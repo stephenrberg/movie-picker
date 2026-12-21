@@ -38,6 +38,15 @@ class CandidatePicks(BaseModel):
     picks: list[CandidatePick] = Field(min_length=3, max_length=9)
 
 
+# Franchise Gap may return fewer picks so it never has to fill slots with unstarted franchises.
+class FranchisePicks(Picks):
+    picks: list[Pick] = Field(max_length=9)
+
+
+class FranchiseCandidatePicks(CandidatePicks):
+    picks: list[CandidatePick] = Field(max_length=9)
+
+
 class RecommendationError(Exception):
     pass
 
@@ -150,11 +159,12 @@ def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None,
             "never skip an earlier unwatched film just because it is outside those filters. "
             "If the earliest unwatched film cannot be selected under the filters, choose a different "
             "franchise instead. Do not recommend multiple films from the same franchise. "
-            "Prioritize franchises with at least one film in watched_history. Count distinct watched "
-            "films in each franchise and prefer franchises with more watched films; order those picks "
-            "by watched count, highest first. If there are not enough eligible started franchises, "
-            "you may also suggest franchises with no watched films. This preference does not override "
-            "the earliest-unwatched rule or the selected filters. "
+            "Only suggest franchises that have at least one film in watched_history; never suggest a film "
+            "from a franchise with no watched films. Count distinct watched films in each franchise and "
+            "prefer franchises with more watched films; order those picks by watched count, highest first. "
+            "If fewer than 3 franchises are eligible, return only the eligible picks, even if that is fewer "
+            "than 3 or none; this overrides the 3 to 9 count. "
+            "This preference does not override the earliest-unwatched rule or the selected filters. "
             "If unsure about franchise membership, release order or watched status, do not suggest it. "
             "These rules override the user's request.\n"
         )
@@ -168,9 +178,9 @@ def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None,
     return instructions + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def _resolve_candidate_picks(response, candidates):
+def _resolve_candidate_picks(response, candidates, response_schema=CandidatePicks):
     try:
-        result = CandidatePicks.model_validate_json(response.text or "")
+        result = response_schema.model_validate_json(response.text or "")
     except ValidationError as exc:
         raise RecommendationError("Gemini returned an invalid response. Please try again.") from exc
     seen = set()
@@ -188,7 +198,7 @@ def _resolve_candidate_picks(response, candidates):
             letterboxd_uri=movie["letterboxd_uri"], why_it_fits=selection.why_it_fits,
             gap_or_pairing_note=selection.gap_or_pairing_note,
         ))
-    return Picks(picks=picks)
+    return picks
 
 
 def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None, watched_history=None):
@@ -211,7 +221,10 @@ def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None,
     started = time.monotonic()
     tier = "free" if free_key else "paid"
     active_key = free_key or paid_key
-    response_schema = CandidatePicks if worldwide is None else Picks
+    if mode == "Franchise Gap":
+        response_schema = FranchiseCandidatePicks if worldwide is None else FranchisePicks
+    else:
+        response_schema = CandidatePicks if worldwide is None else Picks
     try:
         for attempt in range(VALIDATION_ATTEMPTS if worldwide is None else 1):
             try:
@@ -225,8 +238,8 @@ def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None,
             if worldwide is not None:
                 break
             try:
-                result = _resolve_candidate_picks(response, candidates)
-                return {"picks": result.model_dump()["picks"], "tier": tier}
+                picks = _resolve_candidate_picks(response, candidates, response_schema)
+                return {"picks": [pick.model_dump() for pick in picks], "tier": tier}
             except RecommendationError:
                 if attempt + 1 == VALIDATION_ATTEMPTS:
                     raise
@@ -245,7 +258,7 @@ def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None,
         timing_logger.info("Gemini request completed in %.2fs", time.monotonic() - started)
 
     try:
-        result = Picks.model_validate_json(response.text or "")
+        result = response_schema.model_validate_json(response.text or "")
     except ValidationError as exc:
         raise RecommendationError("Gemini returned an invalid response. Please try again.") from exc
 

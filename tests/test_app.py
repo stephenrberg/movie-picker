@@ -250,8 +250,30 @@ class AppTests(unittest.TestCase):
         self.assertIn("outside the selected", request)
         self.assertIn("prefer franchises with more watched films", request)
         self.assertIn("order those picks by watched count, highest first", request)
-        self.assertIn("may also suggest franchises with no watched films", request)
+        self.assertIn("never suggest a film from a franchise with no watched films", request)
+        self.assertIn("return only the eligible picks", request)
         self.assertIn("does not override the earliest-unwatched rule", request)
+
+    def test_franchise_gap_accepts_fewer_than_three_started_franchise_picks(self):
+        films = [
+            ["Anaconda", "1997", "https://boxd.it/anaconda"],
+            ["Anacondas: The Hunt for the Blood Orchid", "2004", "https://boxd.it/anaconda2"],
+            ["Other", "2005", "https://boxd.it/other"],
+            ["Another", "2006", "https://boxd.it/another"],
+        ]
+        archive = export_zip({
+            "watched.csv": csv_text(HEADER, [films[0]]),
+            "watchlist.csv": csv_text(HEADER, films[1:]),
+        })
+        self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
+        with patch.dict(os.environ, {"GEMINI_API_KEY_FREE": "free-key"}), patch.object(
+            recommender, "_generate", return_value=collection_response(ids=(1,))
+        ):
+            response = self.client.post("/api/recommend", json={
+                "mode": "Franchise Gap", "watchlist_only": True, "min_year": 2000,
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(response.json()["picks"]), 1)
 
     def test_director_gap_is_distinct_and_has_watched_history(self):
         self.import_sample()
@@ -390,7 +412,7 @@ class AppTests(unittest.TestCase):
             [602, "Same", 2001, "L"],
         ])
         self.assertLess(len(request.encode("utf-8")), len(json.dumps(candidates).encode("utf-8")) / 2)
-        picks = recommender._resolve_candidate_picks(collection_response([602, 1, 601]), candidates).picks
+        picks = recommender._resolve_candidate_picks(collection_response([602, 1, 601]), candidates)
         self.assertEqual([pick.letterboxd_uri for pick in picks],
                          ["https://boxd.it/b", "https://boxd.it/0", "https://boxd.it/a"])
 
