@@ -1,7 +1,11 @@
 import json
 import logging
+import re
+import threading
 import time
+from collections import defaultdict
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -18,6 +22,15 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_WATCH_LATER_METADATA_BYTES = 20 * 1024
 # Dropdown runtime (minutes) -> hard limit in minutes sent to Gemini and enforced against TMDB.
 RUNTIME_LIMITS = {90: 105, 120: 130, 180: 185}
+FRANCHISE_CACHE_TTL = 300
+_franchise_lock = threading.Lock()
+_franchise_cache = None
+
+
+def _invalidate_franchises():
+    global _franchise_cache
+    with _franchise_lock:
+        _franchise_cache = None
 
 
 class _SkipHealthAccessLog(logging.Filter):
@@ -33,6 +46,7 @@ logging.getLogger("uvicorn.access").addFilter(_SkipHealthAccessLog())
 async def lifespan(app: FastAPI):
     db.init_db()
     rss.clear()
+    _invalidate_franchises()
     yield
 
 
@@ -120,6 +134,7 @@ def stats():
 @app.post("/api/sync-rss")
 def sync_rss():
     result = rss.sync()
+    _invalidate_franchises()
     # Only films newly synced from RSS are enriched; the batch skips anything already cached and fresh.
     new_films = [{"title": film["title"], "year": film["year"]} for film in result.get("rss_films", [])]
     if new_films:
@@ -184,7 +199,115 @@ def _import_movies(content):
     with rss.lock:
         result = db.import_zip(content)
         rss.clear()
+        _invalidate_franchises()
         return result
+
+
+def _franchise_title(title):
+    title = db.title_key(title, None)[0]
+    title = re.sub(r"[^\w]+", " ", title)
+    title = re.sub(r"\bpart\s+(?=(?:\d+|[ivxlcdm]+)\b)", "", title)
+    return " ".join(title.split())
+
+
+def _franchise_movie_matches(movies, movie_ids, collections):
+    by_id = defaultdict(list)
+    parts_by_title = defaultdict(dict)
+    for collection in collections:
+        for part in collection["parts"]:
+            if part.get("year") is not None:
+                parts_by_title[_franchise_title(part["title"])][part["tmdb_id"]] = part
+
+    candidates = defaultdict(list)
+    for movie in movies:
+        if movie["year"] is None:
+            continue
+        tmdb_id = movie_ids.get(db.tmdb_cache_key(movie["title"], movie["year"]))
+        if tmdb_id is not None:
+            by_id[tmdb_id].append(movie)
+            continue
+        title = _franchise_title(movie["title"])
+        choices = []
+        for part in parts_by_title[title].values():
+            difference = abs(movie["year"] - part["year"])
+            if difference <= 2:
+                score = (difference, db.title_key(movie["title"], None) != db.title_key(part["title"], None))
+                choices.append((score, part["tmdb_id"]))
+        if choices:
+            best_score = min(score for score, _ in choices)
+            best_ids = [part_id for score, part_id in choices if score == best_score]
+            if len(best_ids) == 1:
+                candidates[best_ids[0]].append((best_score, movie))
+
+    for part_id, options in candidates.items():
+        best_score = min(score for score, _ in options)
+        best_movies = [movie for score, movie in options if score == best_score]
+        if len(best_movies) == 1 and (part_id not in by_id or best_score == (0, False)):
+            by_id[part_id].extend(best_movies)
+    return by_id
+
+
+def _build_franchises():
+    movies = rss.overlay_movies(db.get_rss_movies())
+    movie_ids, collections = db.load_franchise_inputs()
+    by_id = _franchise_movie_matches(movies, movie_ids, collections)
+    today = date.today().isoformat()
+    franchises = []
+    for collection in collections:
+        parts = []
+        released = sorted(
+            (part for part in collection["parts"] if part.get("release_date") and part["release_date"] <= today),
+            key=lambda part: (part["release_date"], part.get("title", "")),
+        )
+        for part in released:
+            matches = by_id.get(part["tmdb_id"], [])
+            rating = next((movie.get("rating") for movie in matches if movie.get("rating") is not None), None)
+            parts.append({
+                **part,
+                "owned": any(movie["physical"] for movie in matches),
+                "watched": any(movie["watched"] for movie in matches),
+                "rss_watched": any(movie.get("rss_watched", False) for movie in matches),
+                "rating": rating,
+                "poster_url": f"{posters.TMDB_IMAGE_BASE}{part['poster_path']}" if part.get("poster_path") else None,
+            })
+        owned = sum(part["owned"] for part in parts)
+        if not owned:
+            continue
+        watched = sum(part["watched"] for part in parts)
+        owned_watched = sum(part["owned"] and part["watched"] for part in parts)
+        total = len(parts)
+        status = "finished" if watched == total else "in_progress" if watched else "unstarted"
+        franchises.append({
+            "collection_id": collection["collection_id"], "name": collection["name"], "parts": parts,
+            "total_in_franchise": total, "owned_count": owned, "watched_count": watched,
+            "owned_watched_count": owned_watched, "status": status,
+            "full_finished": watched == total, "owned_finished": owned_watched == owned,
+        })
+    order = {"in_progress": 0, "finished": 1, "unstarted": 2}
+    franchises.sort(key=lambda item: (
+        order[item["status"]], -item["watched_count"] / item["total_in_franchise"], item["name"].casefold()
+    ))
+    counts = {"all": len(franchises), **{
+        status: sum(item["status"] == status for item in franchises)
+        for status in ("in_progress", "finished", "unstarted")
+    }}
+    return {"franchises": franchises, "counts": counts}
+
+
+@app.get("/api/franchises")
+def franchises(status: Literal["all", "in_progress", "finished", "unstarted"] = "all"):
+    global _franchise_cache
+    with rss.lock:
+        generation = tmdb_sync.generation()
+        with _franchise_lock:
+            if (_franchise_cache is None or _franchise_cache[0] != generation
+                    or time.monotonic() - _franchise_cache[1] >= FRANCHISE_CACHE_TTL):
+                _franchise_cache = (generation, time.monotonic(), _build_franchises())
+            result = _franchise_cache[2]
+    return {
+        "counts": result["counts"],
+        "franchises": [item for item in result["franchises"] if status == "all" or item["status"] == status],
+    }
 
 
 @app.post("/api/recommend")

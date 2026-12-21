@@ -498,3 +498,16 @@ def load_tmdb_gap_inputs():
             for row in connection.execute("SELECT name, directed_movies_json FROM tmdb_directors")
         ]
     return {"movie_ids": movie_ids, "collections": collections, "directors": directors}
+
+
+def load_franchise_inputs():
+    with connect() as connection:
+        movie_ids = {
+            row["cache_key"]: row["tmdb_id"]
+            for row in connection.execute("SELECT cache_key, tmdb_id FROM tmdb_movies")
+        }
+        collections = [
+            {"collection_id": row["collection_id"], "name": row["name"], "parts": json.loads(row["parts_json"])}
+            for row in connection.execute("SELECT collection_id, name, parts_json FROM tmdb_collections")
+        ]
+    return movie_ids, collections

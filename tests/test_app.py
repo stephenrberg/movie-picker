@@ -129,6 +129,138 @@ class AppTests(unittest.TestCase):
         db.save_tmdb_collection({"collection_id": 20, "name": "Another Franchise Collection",
                                  "parts": parts[5:], "updated_at": stamp})
 
+    def test_franchises_combine_import_rss_and_released_parts(self):
+        self.import_sample()
+        stamp = tmdb_sync._iso(tmdb_sync._now())
+        db.save_tmdb_movie({
+            "tmdb_id": 1, "cache_key": db.tmdb_cache_key("Alpha", 1980), "title": "Alpha alternate",
+            "year": 1980, "collection_id": 10, "updated_at": stamp, "director_ids": [],
+        })
+        def part(id, title, year, release=None):
+            return {"tmdb_id": id, "title": title, "year": year,
+                    "release_date": release if release is not None else f"{year}-01-01", "poster_path": None}
+        db.save_tmdb_collection({"collection_id": 10, "name": "Alpha Collection", "updated_at": stamp, "parts": [
+            part(4, "Missing", 2001), part(9, "External", 1995), part(3, "Gamma", 1990), part(2, "Beta", 1985),
+            part(1, "Alpha alternate", 1981), part(5, "Future", 2999), part(6, "Unknown", 2000, ""),
+        ]})
+        db.save_tmdb_collection({"collection_id": 20, "name": "Delta Collection", "updated_at": stamp,
+                                 "parts": [part(7, "Delta", 2000)]})
+        db.save_tmdb_collection({"collection_id": 30, "name": "Unowned", "updated_at": stamp,
+                                 "parts": [part(3, "Gamma", 1990)]})
+        db.save_tmdb_collection({"collection_id": 40, "name": "Finished Collection", "updated_at": stamp,
+                                 "parts": [part(1, "Alpha alternate", 1981)]})
+        feed = b"""<rss xmlns:letterboxd="https://letterboxd.com"><channel>
+          <item><letterboxd:filmTitle>Beta</letterboxd:filmTitle><letterboxd:filmYear>1985</letterboxd:filmYear><letterboxd:memberRating>4</letterboxd:memberRating></item>
+          <item><letterboxd:filmTitle>Gamma</letterboxd:filmTitle><letterboxd:filmYear>1990</letterboxd:filmYear><letterboxd:memberRating>3</letterboxd:memberRating></item>
+          <item><letterboxd:filmTitle>External</letterboxd:filmTitle><letterboxd:filmYear>1995</letterboxd:filmYear><letterboxd:memberRating>4.5</letterboxd:memberRating></item>
+          </channel></rss>"""
+        response = httpx.Response(200, content=feed, request=httpx.Request("GET", "https://letterboxd.com/test/rss/"))
+        with patch.dict(os.environ, {"LETTERBOXD_USERNAME": "test"}), patch.object(rss.httpx, "get", return_value=response):
+            self.client.post("/api/sync-rss")
+        data = self.client.get("/api/franchises").json()
+        self.assertEqual(data["counts"], {"all": 3, "in_progress": 1, "finished": 1, "unstarted": 1})
+        alpha, finished, delta = data["franchises"]
+        self.assertEqual((alpha["name"], alpha["total_in_franchise"], alpha["owned_count"],
+                          alpha["watched_count"], alpha["owned_watched_count"], alpha["status"]),
+                         ("Alpha Collection", 5, 2, 4, 2, "in_progress"))
+        self.assertTrue(alpha["owned_finished"])
+        self.assertFalse(alpha["full_finished"])
+        self.assertEqual([film["title"] for film in alpha["parts"]], ["Alpha alternate", "Beta", "Gamma", "External", "Missing"])
+        self.assertEqual([(film["owned"], film["watched"], film["rating"], film["rss_watched"])
+                          for film in alpha["parts"]],
+                         [(True, True, 5, False), (True, True, 4, True),
+                          (False, True, 3, True), (False, True, 4.5, True), (False, False, None, False)])
+        self.assertEqual(finished["status"], "finished")
+        self.assertEqual(delta["status"], "unstarted")
+        filtered = self.client.get("/api/franchises?status=unstarted").json()
+        self.assertEqual(filtered["counts"], data["counts"])
+        self.assertEqual([item["name"] for item in filtered["franchises"]], ["Delta Collection"])
+        self.assertEqual(self.client.get("/api/franchises?status=invalid").status_code, 422)
+
+    def test_franchise_matching_handles_title_and_year_differences_without_guessing_remakes(self):
+        films = [
+            ["The Evil Dead", "1981", "https://boxd.it/evil1"],
+            ["The Texas Chainsaw Massacre 2", "1986", "https://boxd.it/texas2"],
+            ["Anchor", "1990", "https://boxd.it/anchor"],
+            ["Remake", "2001", "https://boxd.it/remake"],
+            ["Different Film", "2000", "https://boxd.it/different"],
+            ["Twins", "2000", "https://boxd.it/twins"],
+            ["Collision", "2000", "https://boxd.it/collision1"],
+            ["Collision", "2002", "https://boxd.it/collision2"],
+        ]
+        alternate = ["Alternate", "1998", "https://boxd.it/alternate"]
+        canonical = ["Canonical", "1999", "https://boxd.it/canonical"]
+        archive = export_zip({
+            "watched.csv": csv_text(HEADER, films + [alternate]),
+            "ratings.csv": csv_text(HEADER + ["Rating"], [films[0] + ["4"]]),
+            "lists/physical-media-collection.csv": csv_text(HEADER, films + [canonical]),
+        })
+        self.client.post("/api/import", files={"file": ("export.zip", archive, "application/zip")})
+        stamp = tmdb_sync._iso(tmdb_sync._now())
+        def part(id, title, year):
+            return {"tmdb_id": id, "title": title, "year": year,
+                    "release_date": f"{year}-01-01", "poster_path": None}
+        db.save_tmdb_collection({"collection_id": 1, "name": "Examples", "updated_at": stamp, "parts": [
+            part(1, "The Evil Dead", 1983), part(2, "The Texas Chainsaw Massacre Part 2", 1986),
+            part(3, "Anchor", 1990), part(4, "Remake", 2000), part(5, "Remake", 2002),
+            part(6, "Different Film", 2000), part(7, "Twins", 2000), part(8, "Twins", 2002),
+            part(9, "External", 2001), part(10, "Canonical", 1999), part(11, "Collision", 2001),
+        ]})
+        db.save_tmdb_movie({"tmdb_id": 99, "cache_key": db.tmdb_cache_key("Different Film", 2000),
+                            "title": "Different Film", "year": 2000, "collection_id": None,
+                            "updated_at": stamp, "director_ids": []})
+        db.save_tmdb_movie({"tmdb_id": 10, "cache_key": db.tmdb_cache_key("Alternate", 1998),
+                            "title": "Canonical", "year": 1998, "collection_id": 1,
+                            "updated_at": stamp, "director_ids": []})
+        feed = b"""<rss xmlns:letterboxd="https://letterboxd.com"><channel><item>
+          <letterboxd:filmTitle>External</letterboxd:filmTitle><letterboxd:filmYear>1999</letterboxd:filmYear>
+          <letterboxd:memberRating>3.5</letterboxd:memberRating></item></channel></rss>"""
+        response = httpx.Response(200, content=feed, request=httpx.Request("GET", "https://letterboxd.com/test/rss/"))
+        with patch.dict(os.environ, {"LETTERBOXD_USERNAME": "test"}), patch.object(rss.httpx, "get", return_value=response):
+            self.client.post("/api/sync-rss")
+        data = self.client.get("/api/franchises").json()["franchises"][0]
+        parts = {film["tmdb_id"]: film for film in data["parts"]}
+        for id in (1, 2):
+            self.assertTrue(parts[id]["watched"])
+            self.assertTrue(parts[id]["owned"])
+        self.assertEqual(parts[1]["rating"], 4)
+        self.assertTrue(parts[7]["watched"])
+        self.assertTrue(parts[7]["owned"])
+        self.assertTrue(parts[9]["watched"])
+        self.assertTrue(parts[9]["rss_watched"])
+        self.assertEqual(parts[9]["rating"], 3.5)
+        self.assertTrue(parts[10]["watched"])
+        self.assertTrue(parts[10]["owned"])
+        for id in (4, 5, 6, 8, 11):
+            self.assertFalse(parts[id]["watched"])
+            self.assertFalse(parts[id]["owned"])
+
+    def test_franchise_cache_expires_and_invalidates_on_import_rss_and_tmdb_completion(self):
+        self.seed_franchise_gaps()
+        with patch.object(db, "load_franchise_inputs", wraps=db.load_franchise_inputs) as load:
+            self.client.get("/api/franchises")
+            self.client.get("/api/franchises?status=in_progress")
+            self.assertEqual(load.call_count, 1)
+            with patch("app.main.time.monotonic", return_value=time.monotonic() + 301):
+                self.client.get("/api/franchises")
+            self.assertEqual(load.call_count, 2)
+            self.client.post("/api/sync-rss")
+            self.client.get("/api/franchises")
+            self.assertEqual(load.call_count, 3)
+            async def sync_batch(movies):
+                db.save_tmdb_collection({"collection_id": 20, "name": "Updated Collection",
+                                         "parts": db.get_tmdb_collection(20)["parts"],
+                                         "updated_at": tmdb_sync._iso(tmdb_sync._now())})
+                return {"checked": 0, "resolved": 0, "unmatched": 0, "failed": 0,
+                        "collections_synced": 1, "directors_synced": 0, "skipped": None}
+            with patch.object(tmdb_sync, "enrich_movies_batch", side_effect=sync_batch):
+                tmdb_sync._run_sync()
+            self.assertIn("Updated Collection", [item["name"] for item in self.client.get("/api/franchises").json()["franchises"]])
+            self.assertEqual(load.call_count, 4)
+            self.import_sample()
+            self.client.get("/api/franchises")
+            self.assertEqual(load.call_count, 5)
+
     def test_franchise_mode_passes_all_gaps_and_returns_vibe_movies(self):
         self.seed_franchise_gaps()
 

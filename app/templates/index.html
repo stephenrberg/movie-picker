@@ -93,6 +93,28 @@
     .save { padding: 7px 11px; background: #262631; color: #e9e4ff; border: 1px solid #3b3948; border-radius: 9px; font-size: .8rem; font-weight: 700; }
     .save:hover { background: #33303f; }
     .save[aria-pressed=true] { background: #383044; border-color: #7f689e; color: #ddcaff; }
+    .view-nav, .franchise-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 18px; }
+    .view-nav button, .franchise-filters button { padding: 9px 14px; border: 1px solid #3b3948; border-radius: 999px; background: #262631; color: #f3f2f6; font-weight: 700; font-size: .83rem; }
+    .view-nav button[aria-pressed=true], .franchise-filters button[aria-pressed=true] { background: #c4a9ff; border-color: #c4a9ff; color: #1c132d; }
+    .franchise-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin: 20px 0; }
+    .franchise-filters { margin: 0; }
+    .franchise-search { width: min(100%, 260px); padding: 10px 12px; color: #f2f0f7; border: 1px solid #41404e; border-radius: 9px; background: #14141c; }
+    .franchise-list { display: grid; gap: 10px; }
+    .franchise { border: 1px solid #3b3948; border-radius: 12px; background: #22212d; }
+    .franchise summary { padding: 16px; cursor: pointer; list-style: none; }
+    .franchise summary::-webkit-details-marker { display: none; }
+    .franchise-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .franchise-heading strong { flex: 1; min-width: 150px; }
+    .franchise-progress { height: 5px; background: #41404e; border-radius: 5px; margin: 12px 0 8px; overflow: hidden; }
+    .franchise-progress span { display: block; height: 100%; background: #c4a9ff; }
+    .franchise-content { padding: 0 16px 16px; }
+    .franchise-films { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 12px; margin: 0 0 18px; }
+    .franchise-film { min-width: 0; font-size: .78rem; }
+    .franchise-film .poster { width: 100%; max-width: none; margin-bottom: 7px; }
+    .franchise-film strong { display: block; line-height: 1.3; }
+    .franchise-film .badge { margin-top: 5px; }
+    .franchise-film.missing .poster { opacity: .5; }
+    .franchise-film .year { font-size: .75rem; }
     @media (max-width: 850px) { .stats { grid-template-columns: repeat(3, 1fr); } }
     @media (max-width: 560px) {
       .wrap { padding: 30px 16px 60px; }
@@ -136,6 +158,26 @@
     </section>
     <p class="last-import"><span id="last-import">Last imported: never</span><span class="rss-status" id="rss-status" role="status" hidden></span><span class="rss-status" id="tmdb-status" role="status" hidden></span><button type="button" class="tmdb-refresh" id="tmdb-refresh" hidden>Refresh stale</button></p>
 
+    <nav class="view-nav" aria-label="Views">
+      <button type="button" id="view-picker" aria-pressed="true">Picker</button>
+      <button type="button" id="view-franchises" aria-pressed="false">Franchises</button>
+    </nav>
+    <section class="panel" id="franchises-view" aria-labelledby="franchises-title" hidden>
+      <h2 id="franchises-title">Franchises</h2>
+      <p class="hint">Released films in franchises represented on your shelf. Progress counts the full franchise.</p>
+      <div class="franchise-tools">
+        <div class="franchise-filters" aria-label="Filter franchises">
+          <button type="button" data-franchise-filter="all" aria-pressed="true">All (0)</button>
+          <button type="button" data-franchise-filter="in_progress" aria-pressed="false">In Progress (0)</button>
+          <button type="button" data-franchise-filter="finished" aria-pressed="false">Finished (0)</button>
+          <button type="button" data-franchise-filter="unstarted" aria-pressed="false">Unstarted (0)</button>
+        </div>
+        <input type="search" class="franchise-search" id="franchise-search" placeholder="Search franchises" aria-label="Search franchises">
+      </div>
+      <p class="status" id="franchise-status" role="status"></p>
+      <div class="franchise-list" id="franchise-list"></div>
+    </section>
+    <div id="picker-area">
     <section class="panel" aria-labelledby="finder-title">
       <h2 id="finder-title">What are you in the mood for?</h2>
       <p class="hint">Set the scene, narrow your collection, and let Gemini do the rest.</p>
@@ -188,6 +230,7 @@
       <div class="results-heading"><h2 id="results-title">Your picks</h2><span class="badge" id="tier"></span></div>
       <div class="cards" id="cards"></div>
     </section>
+    </div>
   </main>
   <script>
     const $ = id => document.getElementById(id);
@@ -259,6 +302,7 @@
       const refresh = $("tmdb-refresh");
       clearTimeout(tmdbPollTimer);
       tmdbSyncing = status.syncing;
+      if (!status.syncing) loadFranchises();
       pill.hidden = false;
       pill.classList.remove("error");
       if (!status.enabled) {
@@ -313,6 +357,7 @@
         if (data.status === "ok") {
           status.textContent = `RSS synced: +${data.session_count} watched since export`;
           showStats(await readResponse(await fetch("/api/stats")));
+          loadFranchises();
         }
       } catch (error) {
         const status = $("rss-status");
@@ -331,6 +376,7 @@
         form.append("file", file);
         const data = await readResponse(await fetch("/api/import", { method: "POST", body: form }));
         showStats(data.stats);
+        loadFranchises();
         const missing = data.summary.missing_optional_files;
         const rows = data.summary.rows;
         let message = `Import complete: ${rows.watched} watched, ${rows.ratings} ratings, ${rows.watchlist} watchlist, ${rows.physical} physical rows.`;
@@ -364,6 +410,92 @@
       if (className) node.className = className;
       return node;
     }
+    let franchiseData = null;
+    let franchiseFilter = "all";
+    let franchiseRequest = 0;
+    const franchiseLabels = { all: "All", in_progress: "In Progress", finished: "Finished", unstarted: "Unstarted" };
+    function setView(view) {
+      const isPicker = view === "picker";
+      $("picker-area").hidden = !isPicker;
+      $("franchises-view").hidden = isPicker;
+      $("view-picker").setAttribute("aria-pressed", String(isPicker));
+      $("view-franchises").setAttribute("aria-pressed", String(!isPicker));
+      if (!isPicker) loadFranchises();
+    }
+    $("view-picker").addEventListener("click", () => setView("picker"));
+    $("view-franchises").addEventListener("click", () => setView("franchises"));
+    async function loadFranchises() {
+      const request = ++franchiseRequest;
+      try {
+        const data = await readResponse(await fetch("/api/franchises"));
+        if (request !== franchiseRequest) return;
+        franchiseData = data;
+        renderFranchises();
+      } catch (error) {
+        if (request === franchiseRequest) setStatus("franchise-status", error.message || "Could not load franchises.", true);
+      }
+    }
+    function renderFranchises() {
+      if (!franchiseData) return;
+      for (const button of document.querySelectorAll("[data-franchise-filter]")) {
+        const filter = button.dataset.franchiseFilter;
+        button.textContent = `${franchiseLabels[filter]} (${franchiseData.counts[filter]})`;
+        button.setAttribute("aria-pressed", String(filter === franchiseFilter));
+      }
+      const query = $("franchise-search").value.trim().toLocaleLowerCase();
+      const items = franchiseData.franchises.filter(item =>
+        (franchiseFilter === "all" || item.status === franchiseFilter) && item.name.toLocaleLowerCase().includes(query)
+      );
+      const emptyMessage = franchiseData.counts.all
+        ? "No franchises match these filters."
+        : "No franchises found. Import your physical collection and sync TMDB to populate this view.";
+      setStatus("franchise-status", items.length ? "" : emptyMessage);
+      const list = $("franchise-list");
+      list.replaceChildren();
+      for (const item of items) {
+        const card = element("details", "", "franchise");
+        const summary = element("summary");
+        const heading = element("div", "", "franchise-heading");
+        heading.append(element("strong", item.name), element("span", franchiseLabels[item.status], "badge"));
+        const progress = element("div", "", "franchise-progress");
+        const fill = element("span");
+        fill.style.width = `${item.watched_count / item.total_in_franchise * 100}%`;
+        progress.append(fill);
+        summary.append(heading, progress, element("div", `${item.watched_count} / ${item.total_in_franchise} watched · ${item.owned_count} owned on shelf`, "hint"));
+        const content = element("div", "", "franchise-content");
+        const films = element("div", "", "franchise-films");
+        for (const film of item.parts) {
+          const tile = element("div", "", `franchise-film${film.owned ? "" : " missing"}`);
+          const poster = film.poster_url ? element("img", "", "poster") : element("div", "No poster", "poster poster-placeholder");
+          if (film.poster_url) {
+            poster.src = film.poster_url;
+            poster.alt = `Poster for ${film.title}`;
+            poster.loading = "lazy";
+          }
+          tile.append(poster, element("strong", film.title), element("span", String(film.year || ""), "year"));
+          if (film.watched) tile.append(element("div", `✓ Watched${film.rss_watched ? " · RSS" : ""}`, "badge"));
+          tile.append(element("div", film.owned ? "On Shelf" : "Missing", "badge"));
+          if (film.rating != null) tile.append(element("div", `★ ${film.rating} / 5`, "year"));
+          films.append(tile);
+        }
+        const pick = element("button", "Pick next in this franchise", "primary");
+        pick.type = "button";
+        pick.addEventListener("click", () => {
+          setWatchLaterView(false);
+          $("mode").value = "Franchise Gap";
+          $("prompt").value = `Pick the next film in ${item.name}.`;
+          setView("picker");
+          $("prompt").focus();
+        });
+        content.append(films, pick);
+        card.append(summary, content);
+        list.append(card);
+      }
+    }
+    for (const button of document.querySelectorAll("[data-franchise-filter]")) {
+      button.addEventListener("click", () => { franchiseFilter = button.dataset.franchiseFilter; renderFranchises(); });
+    }
+    $("franchise-search").addEventListener("input", renderFranchises);
     const MIN_YEAR = 1950;
     const THIS_YEAR = new Date().getFullYear();
     function setupYearRange() {

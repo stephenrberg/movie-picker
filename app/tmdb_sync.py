@@ -21,6 +21,7 @@ _syncing = False
 _pending_movies = {}
 _sync_result = None
 _sync_error = None
+_generation = 0
 
 
 class TmdbError(RuntimeError):
@@ -289,7 +290,7 @@ def start_sync(movies, queue_if_running=False):
 
 
 def _run_sync():
-    global _syncing, _sync_result, _sync_error
+    global _syncing, _sync_result, _sync_error, _generation
     try:
         while True:
             with _sync_lock:
@@ -297,6 +298,7 @@ def _run_sync():
                 _pending_movies.clear()
             result = asyncio.run(enrich_movies_batch(movies))
             with _sync_lock:
+                _generation += 1
                 if _sync_result is None:
                     _sync_result = result
                 else:
@@ -308,9 +310,15 @@ def _run_sync():
     except Exception:
         logger.exception("TMDB background sync failed")
         with _sync_lock:
+            _generation += 1
             _sync_error = "TMDB refresh failed. Check server logs and retry."
             _pending_movies.clear()
             _syncing = False
+
+
+def generation():
+    with _sync_lock:
+        return _generation
 
 
 def status(movies):

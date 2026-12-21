@@ -124,10 +124,15 @@ def stats():
 
 def overlay_movies(movies, include_external=True):
     by_id = {film["movie_id"]: film for film in _watched.values() if film["movie_id"] is not None}
-    result = [{**movie, "watched": 1} if movie["id"] in by_id else movie for movie in movies]
+    result = [
+        {**movie, "watched": 1, "rss_watched": True,
+         "rating": movie.get("rating") if movie.get("rating") is not None else by_id[movie["id"]]["rating"]}
+        if movie["id"] in by_id else movie for movie in movies
+    ]
     if include_external:
         result.extend({
             "id": None, "title": film["title"], "year": film["year"],
             "letterboxd_uri": film["letterboxd_uri"], "watched": 1, "physical": 0, "watchlist": 0,
+            "rss_watched": True, "rating": film["rating"],
         } for film in _watched.values() if film["movie_id"] is None)
     return result
