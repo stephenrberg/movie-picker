@@ -66,6 +66,32 @@ def init_db():
                 data TEXT NOT NULL,
                 PRIMARY KEY (title, year)
             );
+            -- TMDB franchise and director data is kept across ZIP re-imports; import_zip only replaces movies.
+            CREATE TABLE IF NOT EXISTS tmdb_movies (
+                tmdb_id INTEGER PRIMARY KEY,
+                cache_key TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                year INTEGER,
+                collection_id INTEGER,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tmdb_collections (
+                collection_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                parts_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tmdb_directors (
+                person_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                directed_movies_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS movie_directors (
+                tmdb_id INTEGER NOT NULL,
+                person_id INTEGER NOT NULL,
+                PRIMARY KEY (tmdb_id, person_id)
+            );
             CREATE TABLE IF NOT EXISTS omdb_cache (
                 title TEXT NOT NULL,
                 year INTEGER NOT NULL,
@@ -356,3 +382,119 @@ def get_taste():
             "ORDER BY rating DESC, title COLLATE NOCASE LIMIT 30"
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+def tmdb_cache_key(title, year):
+    return f"{title_key(title, year)[0]}|{year}"
+
+
+def get_tmdb_movie(cache_key):
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT tmdb_id, cache_key, title, year, collection_id, updated_at FROM tmdb_movies WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        directors = connection.execute(
+            "SELECT person_id FROM movie_directors WHERE tmdb_id = ? ORDER BY person_id", (row["tmdb_id"],)
+        ).fetchall()
+    return {**dict(row), "director_ids": [director["person_id"] for director in directors]}
+
+
+def save_tmdb_movie(record):
+    with connect() as connection:
+        # A re-resolved title can point at a different TMDB id, so drop the stale row for that key first.
+        connection.execute(
+            "DELETE FROM tmdb_movies WHERE cache_key = ? AND tmdb_id != ?", (record["cache_key"], record["tmdb_id"])
+        )
+        connection.execute(
+            """INSERT INTO tmdb_movies (tmdb_id, cache_key, title, year, collection_id, updated_at)
+            VALUES (:tmdb_id, :cache_key, :title, :year, :collection_id, :updated_at)
+            ON CONFLICT(tmdb_id) DO UPDATE SET cache_key = excluded.cache_key, title = excluded.title,
+            year = excluded.year, collection_id = excluded.collection_id, updated_at = excluded.updated_at""",
+            record,
+        )
+        connection.execute("DELETE FROM movie_directors WHERE tmdb_id = ?", (record["tmdb_id"],))
+        connection.executemany(
+            "INSERT INTO movie_directors (tmdb_id, person_id) VALUES (?, ?)",
+            [(record["tmdb_id"], person_id) for person_id in record["director_ids"]],
+        )
+
+
+def get_tmdb_collection(collection_id):
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT collection_id, name, parts_json, updated_at FROM tmdb_collections WHERE collection_id = ?",
+            (collection_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "parts": json.loads(row["parts_json"])}
+
+
+def save_tmdb_collection(record):
+    with connect() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO tmdb_collections (collection_id, name, parts_json, updated_at) VALUES (?, ?, ?, ?)",
+            (record["collection_id"], record["name"], json.dumps(record["parts"], ensure_ascii=False),
+             record["updated_at"]),
+        )
+
+
+def get_tmdb_director(person_id):
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT person_id, name, directed_movies_json, updated_at FROM tmdb_directors WHERE person_id = ?",
+            (person_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "films": json.loads(row["directed_movies_json"])}
+
+
+def save_tmdb_director(record):
+    with connect() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO tmdb_directors (person_id, name, directed_movies_json, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            (record["person_id"], record["name"], json.dumps(record["films"], ensure_ascii=False),
+             record["updated_at"]),
+        )
+
+
+def tmdb_cache_rows():
+    """Return the cache timestamps needed to count fresh and expired TMDB records."""
+    with connect() as connection:
+        return {
+            "movies": [dict(row) for row in connection.execute("SELECT cache_key, updated_at FROM tmdb_movies")],
+            "collections": [row["updated_at"] for row in connection.execute("SELECT updated_at FROM tmdb_collections")],
+            "directors": [row["updated_at"] for row in connection.execute("SELECT updated_at FROM tmdb_directors")],
+            "missing_collections": [tuple(row) for row in connection.execute(
+                "SELECT m.cache_key, m.collection_id FROM tmdb_movies m "
+                "LEFT JOIN tmdb_collections c ON c.collection_id = m.collection_id "
+                "WHERE m.collection_id IS NOT NULL AND c.collection_id IS NULL"
+            )],
+            "missing_directors": [tuple(row) for row in connection.execute(
+                "SELECT m.cache_key, md.person_id FROM tmdb_movies m "
+                "JOIN movie_directors md ON md.tmdb_id = m.tmdb_id "
+                "LEFT JOIN tmdb_directors d ON d.person_id = md.person_id WHERE d.person_id IS NULL"
+            )],
+        }
+
+
+def load_tmdb_gap_inputs():
+    with connect() as connection:
+        movie_ids = {
+            row["cache_key"]: row["tmdb_id"]
+            for row in connection.execute("SELECT cache_key, tmdb_id FROM tmdb_movies")
+        }
+        collections = [
+            {"name": row["name"], "films": json.loads(row["parts_json"])}
+            for row in connection.execute("SELECT name, parts_json FROM tmdb_collections")
+        ]
+        directors = [
+            {"name": row["name"], "films": json.loads(row["directed_movies_json"])}
+            for row in connection.execute("SELECT name, directed_movies_json FROM tmdb_directors")
+        ]
+    return {"movie_ids": movie_ids, "collections": collections, "directors": directors}

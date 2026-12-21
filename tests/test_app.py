@@ -1,8 +1,11 @@
+import asyncio
 import csv
 import io
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -15,7 +18,7 @@ import httpx
 from fastapi.testclient import TestClient
 from google.genai import _api_client, errors
 
-from app import db, omdb, posters, recommender, rss, watchmode
+from app import db, omdb, posters, recommender, rss, tmdb_sync, watchmode
 from app.main import app
 
 
@@ -699,6 +702,181 @@ class AppTests(unittest.TestCase):
                 connection.execute("UPDATE watchmode_cache SET data = ?", (json.dumps(entry),))
             watchmode.availability("Gamma", 1990)
         self.assertEqual(fetch.call_count, 2)
+
+
+class TmdbCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        for patcher in (
+            patch.object(db, "DB_PATH", Path(self.temp.name) / "movies.db"),
+            patch.object(tmdb_sync, "REQUEST_DELAY", 0),
+            patch.dict(os.environ, {"TMDB_API_KEY": "test", "TMDB_CACHE_TTL_DAYS": "90"}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        db.init_db()
+
+    def test_refresh_returns_while_sync_runs_and_reports_progress(self):
+        started = threading.Event()
+        release = threading.Event()
+        finished_request = threading.Event()
+        responses = []
+        batches = []
+
+        async def slow_sync(movies):
+            batches.append(movies)
+            started.set()
+            await asyncio.to_thread(release.wait)
+            return {"checked": len(movies), "resolved": 1, "unmatched": 0, "failed": 0,
+                    "collections_synced": 0, "directors_synced": 0, "skipped": None}
+
+        with patch.object(tmdb_sync, "enrich_movies_batch", side_effect=slow_sync), \
+             patch.object(db, "get_rss_movies", return_value=[{"id": 1, "title": "Alpha", "year": 1980}]), \
+             TestClient(app) as client:
+            def request_refresh():
+                try:
+                    responses.append(client.post("/api/sync-tmdb"))
+                finally:
+                    finished_request.set()
+
+            request_thread = threading.Thread(target=request_refresh)
+            request_thread.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertTrue(finished_request.wait(2), "Refresh request waited for the sync to finish")
+                self.assertEqual(responses[0].status_code, 202)
+                self.assertTrue(client.get("/api/tmdb-status").json()["syncing"])
+                response = client.post("/api/sync-tmdb")
+                self.assertEqual(response.status_code, 202)
+                self.assertFalse(response.json()["started"])
+            finally:
+                release.set()
+                request_thread.join(5)
+
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                status = client.get("/api/tmdb-status").json()
+                if not status["syncing"]:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(status["syncing"])
+            self.assertEqual(status["sync_result"]["failed"], 0)
+            self.assertEqual(len(batches), 2)
+
+    def test_background_sync_exception_is_visible_and_retryable(self):
+        async def failing_sync(movies):
+            raise RuntimeError("simulated failure")
+
+        with patch.object(tmdb_sync, "enrich_movies_batch", side_effect=failing_sync), \
+             TestClient(app) as client:
+            response = client.post("/api/sync-tmdb")
+            self.assertEqual(response.status_code, 202)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                status = client.get("/api/tmdb-status").json()
+                if not status["syncing"]:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(status["syncing"])
+            self.assertIn("failed", status["sync_error"])
+
+    def test_missing_director_is_reported_as_pending_related_data(self):
+        db.save_tmdb_movie({"tmdb_id": 1, "cache_key": db.tmdb_cache_key("Alpha", 1980),
+                            "title": "Alpha", "year": 1980, "collection_id": 10,
+                            "updated_at": tmdb_sync._iso(tmdb_sync._now()), "director_ids": [7]})
+        result = tmdb_sync.status([{"title": "Alpha", "year": 1980}])
+        self.assertEqual(result["pending_count"], 0)
+        self.assertEqual(result["missing_related_count"], 2)
+
+    def test_fresh_cache_makes_no_request(self):
+        key = db.tmdb_cache_key("Alpha", 1980)
+        db.save_tmdb_movie({"tmdb_id": 1, "cache_key": key, "title": "Alpha", "year": 1980,
+                            "collection_id": None, "updated_at": tmdb_sync._iso(tmdb_sync._now()),
+                            "director_ids": [7]})
+        calls = []
+        transport = httpx.MockTransport(lambda request: calls.append(request) or httpx.Response(500))
+
+        async def run():
+            async with tmdb_sync.TmdbClient(key="test", transport=transport) as tmdb:
+                return await tmdb_sync.resolve_and_cache_movie("Alpha", 1980, tmdb)
+
+        record = asyncio.run(run())
+        self.assertEqual(record["tmdb_id"], 1)
+        self.assertEqual(calls, [])
+
+    def test_429_is_retried_after_retry_after(self):
+        responses = [
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            httpx.Response(200, json={"name": "Mad Max", "parts": [
+                {"id": 1, "title": "Mad Max", "release_date": "1979-04-12", "poster_path": None},
+            ]}),
+        ]
+        calls = []
+        transport = httpx.MockTransport(lambda request: calls.append(request) or responses.pop(0))
+
+        async def run():
+            async with tmdb_sync.TmdbClient(key="test", transport=transport) as tmdb:
+                return await tmdb_sync.sync_collection(10, tmdb)
+
+        record = asyncio.run(run())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([part["tmdb_id"] for part in record["parts"]], [1])
+        self.assertEqual(db.get_tmdb_collection(10)["name"], "Mad Max")
+
+    def test_gap_inputs_use_films_key_for_franchises(self):
+        db.save_tmdb_collection({"collection_id": 10, "name": "Mad Max", "updated_at": tmdb_sync._iso(tmdb_sync._now()),
+                                 "parts": [{"tmdb_id": 1, "title": "Mad Max", "release_date": "1979-04-12",
+                                            "year": 1979, "poster_path": None}]})
+        inputs = db.load_tmdb_gap_inputs()
+        self.assertEqual(inputs["collections"][0]["films"][0]["tmdb_id"], 1)
+
+    def test_physical_scope_limits_missing_films(self):
+        movies = [
+            {"title": "Mad Max", "year": 1979, "watched": True, "physical": False, "watchlist": False},
+            {"title": "The Road Warrior", "year": 1981, "watched": False, "physical": False, "watchlist": False},
+            {"title": "Fury Road", "year": 2015, "watched": False, "physical": True, "watchlist": False},
+        ]
+        films = [
+            {"tmdb_id": 1, "title": "Mad Max", "release_date": "1979-04-12", "year": 1979, "poster_path": None},
+            {"tmdb_id": 2, "title": "The Road Warrior", "release_date": "1981-12-11", "year": 1981, "poster_path": None},
+            {"tmdb_id": 3, "title": "Fury Road", "release_date": "2015-05-15", "year": 2015, "poster_path": None},
+        ]
+        tmdb_inputs = {
+            "movie_ids": {db.tmdb_cache_key(m["title"], m["year"]): i for i, m in enumerate(movies, start=1)},
+            "collections": [{"name": "Mad Max", "films": films}],
+            "directors": [],
+        }
+        scope = [m for m in movies if m["physical"]]
+        report = recommender.build_gap_report(movies, tmdb_inputs, scope_movies=scope, today="2030-01-01")
+        self.assertEqual(len(report["franchise_gaps"]), 1)
+        gap = report["franchise_gaps"][0]
+        self.assertEqual(gap["missing"], [{"title": "Fury Road", "year": 2015}])
+        self.assertEqual(gap["note"], "Mad Max — 1/3 watched · 2 remaining")
+
+        unscoped = recommender.build_gap_report(movies, tmdb_inputs, scope_movies=None, today="2030-01-01")
+        self.assertEqual(unscoped["franchise_gaps"][0]["missing_count"], 2)
+
+    def test_tmdb_cache_survives_zip_reimport(self):
+        key = db.tmdb_cache_key("Alpha", 1980)
+        db.save_tmdb_movie({"tmdb_id": 1, "cache_key": key, "title": "Alpha", "year": 1980,
+                            "collection_id": None, "updated_at": tmdb_sync._iso(tmdb_sync._now()),
+                            "director_ids": []})
+        db.import_zip(sample_export())
+        self.assertIsNotNone(db.get_tmdb_movie(key))
+
+    def test_status_counts_expired_and_pending(self):
+        fresh = tmdb_sync._iso(tmdb_sync._now())
+        old = tmdb_sync._iso(tmdb_sync._now() - timedelta(days=200))
+        db.save_tmdb_movie({"tmdb_id": 1, "cache_key": db.tmdb_cache_key("Alpha", 1980), "title": "Alpha",
+                            "year": 1980, "collection_id": 10, "updated_at": fresh, "director_ids": []})
+        db.save_tmdb_collection({"collection_id": 10, "name": "Mad Max", "parts": [], "updated_at": old})
+        movies = [{"title": "Alpha", "year": 1980}, {"title": "Beta", "year": 1985}]
+        result = tmdb_sync.status(movies)
+        self.assertEqual(
+            {key: result[key] for key in ("enabled", "movies_cached", "collections_cached", "expired_count", "pending_count")},
+            {"enabled": True, "movies_cached": 1, "collections_cached": 1, "expired_count": 1, "pending_count": 1},
+        )
 
 
 if __name__ == "__main__":

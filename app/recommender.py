@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import time
+from datetime import date
 from typing import Literal
 
 import httpx
@@ -9,10 +10,12 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel, Field, ValidationError
 
-from app.db import title_key
+from app.db import tmdb_cache_key, title_key
 
 logger = logging.getLogger(__name__)
 timing_logger = logging.getLogger("uvicorn.error")
+GAP_MODE = "Director / Franchise Gap"
+MAX_GAP_TITLES = 15
 
 
 class Pick(BaseModel):
@@ -106,7 +109,61 @@ def _in_year_range(year, worldwide):
     )
 
 
-def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None, watched_history=None):
+def _tmdb_ids(movies, movie_ids):
+    ids = set()
+    for movie in movies:
+        if movie["year"] is not None:
+            tmdb_id = movie_ids.get(tmdb_cache_key(movie["title"], movie["year"]))
+            if tmdb_id is not None:
+                ids.add(tmdb_id)
+    return ids
+
+
+def _film_label(film):
+    return {"title": film["title"], "year": film["year"]}
+
+
+def _progress_entries(kind, groups, watched_ids, allowed_ids, today):
+    entries = []
+    for group in groups:
+        released = [f for f in group["films"] if f["release_date"] and f["release_date"] <= today]
+        watched = [f for f in released if f["tmdb_id"] in watched_ids]
+        missing = [
+            f for f in released
+            if f["tmdb_id"] not in watched_ids and (allowed_ids is None or f["tmdb_id"] in allowed_ids)
+        ]
+        if not watched or not missing:
+            continue
+        remaining = len(released) - len(watched)
+        entries.append({
+            "type": kind,
+            "name": group["name"],
+            "note": f"{group['name']} — {len(watched)}/{len(released)} watched · {remaining} remaining",
+            "watched_count": len(watched),
+            "watched": [_film_label(f) for f in watched[:MAX_GAP_TITLES]],
+            "missing_count": len(missing),
+            "missing": [_film_label(f) for f in missing[:MAX_GAP_TITLES]],
+        })
+    return sorted(entries, key=lambda e: (-e["watched_count"], e["name"]))
+
+
+def build_gap_report(movies, tmdb_inputs, scope_movies=None, today=None):
+    """Cross-reference TMDB franchises and directors with the watched list.
+
+    An entry is active when it has at least one released watched film and at least one released
+    missing film. scope_movies limits which missing films may be suggested; None allows any film.
+    """
+    today = today or date.today().isoformat()
+    movie_ids = tmdb_inputs["movie_ids"]
+    watched_ids = _tmdb_ids([m for m in movies if m["watched"]], movie_ids)
+    allowed_ids = None if scope_movies is None else _tmdb_ids(scope_movies, movie_ids)
+    return {
+        "franchise_gaps": _progress_entries("franchise", tmdb_inputs["collections"], watched_ids, allowed_ids, today),
+        "director_gaps": _progress_entries("director", tmdb_inputs["directors"], watched_ids, allowed_ids, today),
+    }
+
+
+def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None, watched_history=None, gaps=None):
     if worldwide is None:
         compact_candidates = []
         for candidate_id, movie in enumerate(candidates, start=1):
@@ -169,6 +226,16 @@ def _build_request(candidates, taste, prompt, mode, worldwide, max_runtime=None,
             "These rules override the user's request.\n"
         )
         data["watched_history"] = watched_history
+    elif mode == GAP_MODE:
+        instructions += (
+            "Director / Franchise Gap: 'gaps' lists only the active franchises and directors, where the user "
+            "has watched at least one released entry and still has missing entries. Each entry's 'note' gives "
+            "its progress. Pick films only from the 'missing' lists of these entries, favouring entries with "
+            "more watched films and, for franchises, the earliest unwatched entry in release order. Do not "
+            "pick films outside the supplied data. For each pick copy its entry's 'note' exactly into "
+            "gap_or_pairing_note. Respect all selected filters.\n"
+        )
+        data["gaps"] = gaps
     if max_runtime is not None:
         instructions += (
             f"Hard constraint: every pick must run {max_runtime} minutes or less. This overrides the user's "
@@ -201,13 +268,13 @@ def _resolve_candidate_picks(response, candidates, response_schema=CandidatePick
     return picks
 
 
-def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None, watched_history=None):
+def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None, watched_history=None, gaps=None):
     """Pick films from the candidates, or from any film when worldwide is set.
 
     worldwide is None for collection scopes. Otherwise it is a dict with keys owned (every movie in the
     import), excluded (films to avoid), min_year and max_year. Worldwide picks that are not in owned are
     returned as External Suggestion. max_runtime (minutes) is passed to Gemini as a constraint; the caller
-    enforces it against TMDB runtimes.
+    enforces it against TMDB runtimes. gaps is the report from build_gap_report, used by the gap mode.
     """
     free_key = os.environ.get("GEMINI_API_KEY_FREE", "").strip()
     paid_key = os.environ.get("GEMINI_API_KEY_PAID", "").strip()
@@ -215,8 +282,10 @@ def recommend(candidates, taste, prompt, mode, worldwide=None, max_runtime=None,
         raise RecommendationError("Configure a Gemini API key in .env before requesting picks.")
     if worldwide is None and len(candidates) < 3:
         raise RecommendationError("At least three matching movies with known years are needed. Try relaxing the filters.")
+    if mode == GAP_MODE and not (gaps and (gaps["franchise_gaps"] or gaps["director_gaps"])):
+        raise RecommendationError("No active franchise or director gaps. Refresh TMDB data or relax the filters.")
 
-    request = _build_request(candidates, taste, prompt, mode, worldwide, max_runtime, watched_history)
+    request = _build_request(candidates, taste, prompt, mode, worldwide, max_runtime, watched_history, gaps)
     timing_logger.info("Gemini prompt size: %d bytes", len(request.encode("utf-8")))
     started = time.monotonic()
     tier = "free" if free_key else "paid"

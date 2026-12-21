@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
-from app import db, omdb, posters, recommender, rss, watchmode
+from app import db, omdb, posters, recommender, rss, tmdb_sync, watchmode
 
 logger = logging.getLogger(__name__)
 timing_logger = logging.getLogger("uvicorn.error")
@@ -119,7 +119,29 @@ def stats():
 
 @app.post("/api/sync-rss")
 def sync_rss():
-    return rss.sync()
+    result = rss.sync()
+    # Only films newly synced from RSS are enriched; the batch skips anything already cached and fresh.
+    new_films = [{"title": film["title"], "year": film["year"]} for film in result.get("rss_films", [])]
+    if new_films:
+        tmdb_sync.start_sync(new_films, queue_if_running=True)
+    return result
+
+
+@app.get("/api/tmdb-status")
+def tmdb_status():
+    with rss.lock:
+        movies = rss.overlay_movies(db.get_rss_movies())
+    return tmdb_sync.status(movies)
+
+
+@app.post("/api/sync-tmdb", status_code=202)
+def sync_tmdb():
+    if not tmdb_sync.api_key():
+        raise HTTPException(status_code=400, detail="Set TMDB_API_KEY in .env before syncing TMDB data.")
+    with rss.lock:
+        movies = rss.overlay_movies(db.get_rss_movies())
+    started = tmdb_sync.start_sync(movies, queue_if_running=True)
+    return {"started": started, **tmdb_sync.status(movies)}
 
 
 @app.get("/api/watch-later")
@@ -149,9 +171,11 @@ async def import_movies(file: Annotated[UploadFile, File()]):
         if len(content) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="ZIP upload exceeds the 20 MB limit.")
         try:
-            return await run_in_threadpool(_import_movies, content)
+            result = await run_in_threadpool(_import_movies, content)
         except db.ImportErrorDetail as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        tmdb_sync.start_sync(db.get_all_movies(), queue_if_running=True)
+        return result
     finally:
         await file.close()
 
@@ -166,20 +190,22 @@ def _import_movies(content):
 @app.post("/api/recommend")
 def recommend(request: RecommendationRequest):
     started = time.monotonic()
-    unwatched = request.unwatched_only or request.mode == "Franchise Gap"
+    gap_mode = request.mode == recommender.GAP_MODE
+    unwatched = request.unwatched_only or request.mode == "Franchise Gap" or gap_mode
     # The dropdown shows the nominal length; the hard limit is a little looser so shorter films aren't dropped.
     max_runtime = RUNTIME_LIMITS.get(request.max_runtime)
     # With neither collection box ticked, picks can come from any film in the world.
     worldwide = None
     candidates = []
+    scope = None
+    gaps = None
     with rss.lock:
         movies = rss.overlay_movies(db.get_rss_movies())
         if request.physical_only or request.watchlist_only:
-            candidates = rss.overlay_movies(db.get_candidates(
+            scope = rss.overlay_movies(db.get_candidates(
                 request.physical_only, request.watchlist_only, False, request.min_year, request.max_year,
             ), include_external=False)
-            if unwatched:
-                candidates = [movie for movie in candidates if not movie["watched"]]
+            candidates = [movie for movie in scope if not movie["watched"]] if unwatched else scope
         else:
             worldwide = {
                 "owned": [movie for movie in movies if movie["year"] is not None],
@@ -188,13 +214,16 @@ def recommend(request: RecommendationRequest):
                 "max_year": request.max_year,
             }
             worldwide["excluded"] = [movie for movie in worldwide["owned"] if movie["watched"]] if unwatched else []
+        if gap_mode:
+            # Physical or watchlist scope limits suggested missing films to that scope; otherwise any film qualifies.
+            gaps = recommender.build_gap_report(movies, db.load_tmdb_gap_inputs(), scope_movies=scope)
         watched_history = (
             [{"title": movie["title"], "year": movie["year"]} for movie in movies if movie["watched"]]
             if request.mode in ("Director Gap", "Franchise Gap") else None
         )
     try:
         result = recommender.recommend(
-            candidates, db.get_taste(), request.prompt, request.mode, worldwide, max_runtime, watched_history,
+            candidates, db.get_taste(), request.prompt, request.mode, worldwide, max_runtime, watched_history, gaps,
         )
     except recommender.RecommendationError as exc:
         timing_logger.info("Recommendation failed after %.2fs", time.monotonic() - started)

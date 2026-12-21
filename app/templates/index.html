@@ -36,6 +36,10 @@
     .last-import { color: #888697; font-size: .8rem; margin: 0 0 30px; }
     .rss-status { display: inline-block; margin-left: 8px; padding: 4px 9px; border-radius: 999px; background: #383044; color: #ddcaff; }
     .rss-status[hidden] { display: none; }
+    .tmdb-refresh { margin-left: 8px; padding: 4px 10px; border: 1px solid #5b4a7a; border-radius: 999px; background: transparent; color: #ddcaff; font: inherit; font-size: .8rem; cursor: pointer; }
+    .tmdb-refresh:hover { background: #383044; }
+    .tmdb-refresh:disabled { opacity: .6; cursor: wait; }
+    .tmdb-refresh[hidden] { display: none; }
     .panel { padding: 26px; }
     h2 { font-size: 1.2rem; letter-spacing: -.02em; margin: 0 0 6px; }
     .hint { margin: 0; font-size: .86rem; line-height: 1.5; color: #a4a2b3; }
@@ -130,7 +134,7 @@
         <span class="progress-label" id="physical-progress">Physical watched</span>
       </div>
     </section>
-    <p class="last-import"><span id="last-import">Last imported: never</span><span class="rss-status" id="rss-status" role="status" hidden></span></p>
+    <p class="last-import"><span id="last-import">Last imported: never</span><span class="rss-status" id="rss-status" role="status" hidden></span><span class="rss-status" id="tmdb-status" role="status" hidden></span><button type="button" class="tmdb-refresh" id="tmdb-refresh" hidden>Refresh stale</button></p>
 
     <section class="panel" aria-labelledby="finder-title">
       <h2 id="finder-title">What are you in the mood for?</h2>
@@ -148,6 +152,7 @@
               <option>Mood / Vibe Pick</option>
               <option>Director Gap</option>
               <option>Franchise Gap</option>
+              <option>Director / Franchise Gap</option>
               <option>Double Feature Pairing</option>
             </select>
           </label>
@@ -233,6 +238,67 @@
       showUploadAge();
     }
     setInterval(() => { if (lastImported) showUploadAge(); }, 60000);
+    let tmdbPollTimer = null;
+    let tmdbSyncing = false;
+    function scheduleTmdbPoll() {
+      clearTimeout(tmdbPollTimer);
+      tmdbPollTimer = setTimeout(loadTmdbStatus, 2000);
+    }
+    function showTmdbError(message) {
+      const pill = $("tmdb-status");
+      pill.hidden = false;
+      pill.classList.add("error");
+      pill.textContent = message;
+      const refresh = $("tmdb-refresh");
+      refresh.hidden = false;
+      refresh.disabled = false;
+      refresh.textContent = "Refresh stale";
+    }
+    function showTmdbStatus(status) {
+      const pill = $("tmdb-status");
+      const refresh = $("tmdb-refresh");
+      clearTimeout(tmdbPollTimer);
+      tmdbSyncing = status.syncing;
+      pill.hidden = false;
+      pill.classList.remove("error");
+      if (!status.enabled) {
+        pill.textContent = "TMDB: set TMDB_API_KEY to enable";
+        refresh.hidden = true;
+        return;
+      }
+      pill.textContent = `TMDB: ${status.movies_cached.toLocaleString()} movies · ${status.collections_cached.toLocaleString()} franchises · ${status.directors_cached.toLocaleString()} directors`;
+      const failed = status.sync_error || (status.sync_result && status.sync_result.failed > 0);
+      if (status.syncing) {
+        pill.textContent += " · refreshing…";
+        scheduleTmdbPoll();
+      } else if (failed) {
+        pill.textContent += status.sync_error ? ` · ${status.sync_error}` : ` · ${status.sync_result.failed} requests failed; retry`;
+        pill.classList.add("error");
+      }
+      refresh.hidden = !status.syncing && !failed && status.expired_count + status.pending_count + status.missing_related_count === 0;
+      refresh.disabled = status.syncing;
+      refresh.textContent = status.syncing ? "Refreshing…" : "Refresh stale";
+      refresh.title = `${status.expired_count} expired · ${status.pending_count} movies and ${status.missing_related_count} filmographies not yet cached`;
+    }
+    async function loadTmdbStatus() {
+      try {
+        showTmdbStatus(await readResponse(await fetch("/api/tmdb-status")));
+      } catch (error) {
+        showTmdbError(error.message || "Could not load TMDB status.");
+        if (tmdbSyncing) scheduleTmdbPoll();
+      }
+    }
+    async function refreshTmdb() {
+      const button = $("tmdb-refresh");
+      button.disabled = true;
+      button.textContent = "Refreshing…";
+      try {
+        showTmdbStatus(await readResponse(await fetch("/api/sync-tmdb", { method: "POST" })));
+      } catch (error) {
+        showTmdbError(error.message || "Could not refresh TMDB data.");
+      }
+    }
+    $("tmdb-refresh").addEventListener("click", refreshTmdb);
     async function syncRss() {
       try {
         const data = await readResponse(await fetch("/api/sync-rss", { method: "POST" }));
@@ -272,6 +338,7 @@
         setStatus("upload-status", message);
         setWatchLaterView(false);
         await syncRss();
+        loadTmdbStatus();
       } catch (error) {
         setStatus("upload-status", error.message || "Import failed.", true);
       } finally {
@@ -528,7 +595,7 @@
     fetch("/api/stats").then(readResponse).then(showStats).catch(error => {
       $("upload-age").textContent = "Last upload: unavailable";
       setStatus("upload-status", error.message || "Could not load collection stats.", true);
-    }).then(syncRss);
+    }).then(syncRss).then(loadTmdbStatus);
     loadWatchLater().catch(error => setStatus("pick-status", error.message || "Could not load Watch later.", true));
   </script>
 </body>
