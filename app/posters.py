@@ -1,16 +1,28 @@
 import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from app import db
+from app import db, watch_providers
 
 logger = logging.getLogger(__name__)
 
 TMDB_SEARCH_URL = "https://api.themoviedb.org/3/search/movie"
 TMDB_DETAILS_URL = "https://api.themoviedb.org/3/movie/{}"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
+TMDB_REGION = "AU"
+# TMDB's provider list for AU, mapped to display types; WATCH_PROVIDER_TYPES filters them when a card is built.
+TMDB_PROVIDER_TYPES = (
+    ("flatrate", "subscription"), ("free", "free"), ("ads", "free"), ("rent", "rent"), ("buy", "buy"),
+)
+# Streaming catalogues change often, so cached movie details and availability are refetched after this long.
+CACHE_TTL = timedelta(days=14)
+
+
+class TmdbError(Exception):
+    """Raised when a TMDB lookup by ID fails and should not be cached."""
 
 
 def _api_key():
@@ -51,6 +63,9 @@ def _details(api_key, tmdb_id):
         None,
     )
     return {
+        "title": data.get("title"),
+        "year": int(data["release_date"][:4]) if data.get("release_date") else None,
+        "poster_path": data.get("poster_path"),
         "runtime": data.get("runtime") or None,
         "genres": [genre["name"] for genre in data.get("genres", [])],
         "director": director,
@@ -117,3 +132,65 @@ def movie_info(title, year):
         data = fresh_data
         _store(title, year, data)
     return _info(data)
+
+
+def _watch_providers(api_key, tmdb_id):
+    response = httpx.get(
+        TMDB_DETAILS_URL.format(f"{tmdb_id}/watch/providers"),
+        params={"api_key": api_key},
+        timeout=10,
+    )
+    response.raise_for_status()
+    region = response.json().get("results", {}).get(TMDB_REGION, {})
+    services = {}
+    for key, kind in TMDB_PROVIDER_TYPES:
+        for provider in region.get(key) or []:
+            name = provider.get("provider_name")
+            if name:
+                services.setdefault((name, kind), {"name": name, "type": kind, "url": region.get("link")})
+    return list(services.values())
+
+
+def _cached_by_id(tmdb_id):
+    with db.connect() as connection:
+        row = connection.execute(
+            "SELECT data, fetched_at FROM tmdb_movie_cache WHERE tmdb_id = ?",
+            (tmdb_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    if datetime.now(timezone.utc) - datetime.fromisoformat(row["fetched_at"]) > CACHE_TTL:
+        return None
+    return json.loads(row["data"])
+
+
+def _store_by_id(tmdb_id, data):
+    with db.connect() as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO tmdb_movie_cache (tmdb_id, data, fetched_at) VALUES (?, ?, ?)",
+            (tmdb_id, json.dumps(data), datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def movie_by_tmdb_id(tmdb_id):
+    """Return a Picker-shaped TMDB record for one film, including AU streaming options.
+
+    Raises TmdbError when the lookup fails; failed lookups are not cached.
+    """
+    api_key = _api_key()
+    entry = _cached_by_id(tmdb_id)
+    if entry is None:
+        try:
+            details = _details(api_key, tmdb_id)
+            where_to_watch = _watch_providers(api_key, tmdb_id)
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("TMDB movie lookup failed: %s", type(exc).__name__)
+            raise TmdbError("TMDB lookup failed. Please try again.") from exc
+        entry = {"details": details, "where_to_watch": where_to_watch}
+        _store_by_id(tmdb_id, entry)
+    return {
+        **_info(entry["details"]),
+        "title": entry["details"].get("title"),
+        "year": entry["details"].get("year"),
+        "where_to_watch": watch_providers.filter_providers(entry["where_to_watch"]),
+    }

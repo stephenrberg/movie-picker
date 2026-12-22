@@ -247,6 +247,26 @@ def _franchise_movie_matches(movies, movie_ids, collections):
     return by_id
 
 
+def _letterboxd_url(tmdb_id, matches):
+    # Letterboxd redirects /tmdb/{id}/ to the exact film page, so it works when no imported URI is known.
+    uri = next((movie["letterboxd_uri"] for movie in matches if movie.get("letterboxd_uri")), None)
+    return uri or f"https://letterboxd.com/tmdb/{tmdb_id}/"
+
+
+def _pick_source(matches):
+    if not matches:
+        return "External Suggestion"
+    physical = any(movie["physical"] for movie in matches)
+    watchlist = any(movie["watchlist"] for movie in matches)
+    if physical and watchlist:
+        return "Both"
+    if physical:
+        return "Physical Collection"
+    if watchlist:
+        return "Watchlist"
+    return "Watched" if any(movie["watched"] for movie in matches) else "External Suggestion"
+
+
 def _build_franchises():
     movies = rss.overlay_movies(db.get_rss_movies())
     movie_ids, collections = db.load_franchise_inputs()
@@ -269,6 +289,7 @@ def _build_franchises():
                 "rss_watched": any(movie.get("rss_watched", False) for movie in matches),
                 "rating": rating,
                 "poster_url": f"{posters.TMDB_IMAGE_BASE}{part['poster_path']}" if part.get("poster_path") else None,
+                "letterboxd_url": _letterboxd_url(part["tmdb_id"], matches),
             })
         owned = sum(part["owned"] for part in parts)
         if not owned:
@@ -294,8 +315,7 @@ def _build_franchises():
     return {"franchises": franchises, "counts": counts}
 
 
-@app.get("/api/franchises")
-def franchises(status: Literal["all", "in_progress", "finished", "unstarted"] = "all"):
+def _franchise_snapshot():
     global _franchise_cache
     with rss.lock:
         generation = tmdb_sync.generation()
@@ -303,11 +323,64 @@ def franchises(status: Literal["all", "in_progress", "finished", "unstarted"] = 
             if (_franchise_cache is None or _franchise_cache[0] != generation
                     or time.monotonic() - _franchise_cache[1] >= FRANCHISE_CACHE_TTL):
                 _franchise_cache = (generation, time.monotonic(), _build_franchises())
-            result = _franchise_cache[2]
+            return _franchise_cache[2]
+
+
+@app.get("/api/franchises")
+def franchises(status: Literal["all", "in_progress", "finished", "unstarted"] = "all"):
+    result = _franchise_snapshot()
     return {
         "counts": result["counts"],
         "franchises": [item for item in result["franchises"] if status == "all" or item["status"] == status],
     }
+
+
+@app.get("/api/movie/by-tmdb/{tmdb_id}")
+def movie_by_tmdb(tmdb_id: int, collection_id: int | None = None):
+    """Return one film as a Picker card without calling Gemini.
+
+    With collection_id, the film must be the next unwatched part of that franchise in release order.
+    """
+    if not tmdb_sync.api_key():
+        raise HTTPException(status_code=400, detail="Set TMDB_API_KEY in .env before looking up films.")
+    label = "Direct pick"
+    why_it_fits = "Picked directly from TMDB and your Letterboxd data."
+    note = None
+    if collection_id is not None:
+        franchise = next(
+            (item for item in _franchise_snapshot()["franchises"] if item["collection_id"] == collection_id), None,
+        )
+        if franchise is None:
+            raise HTTPException(status_code=404, detail="Franchise not found.")
+        next_part = next((part for part in franchise["parts"] if not part["watched"]), None)
+        if next_part is None:
+            raise HTTPException(status_code=404, detail="Every released film in this franchise is already watched.")
+        if next_part["tmdb_id"] != tmdb_id:
+            raise HTTPException(status_code=409, detail="That film is not the next unwatched film in this franchise.")
+        label = "Next in franchise"
+        why_it_fits = "Next unwatched film in release order."
+        note = (
+            f"{franchise['name']} — {franchise['watched_count']}/{franchise['total_in_franchise']} watched"
+            " · Next up in release order"
+        )
+    with rss.lock:
+        movies = rss.overlay_movies(db.get_rss_movies())
+        movie_ids, collections = db.load_franchise_inputs()
+    matches = _franchise_movie_matches(movies, movie_ids, collections).get(tmdb_id, [])
+    try:
+        details = posters.movie_by_tmdb_id(tmdb_id)
+    except posters.TmdbError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    card = {
+        **details,
+        "source": _pick_source(matches),
+        "why_it_fits": why_it_fits,
+        "gap_or_pairing_note": note,
+        "letterboxd_uri": _letterboxd_url(tmdb_id, matches),
+    }
+    if details["year"] is not None:
+        card.update(omdb.ratings(details["title"], details["year"]))
+    return {"label": label, "picks": [card]}
 
 
 @app.post("/api/recommend")

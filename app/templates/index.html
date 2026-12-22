@@ -115,6 +115,10 @@
     .franchise-film .badge { margin-top: 5px; }
     .franchise-film.missing .poster { opacity: .5; }
     .franchise-film .year { font-size: .75rem; }
+    .franchise-link { display: block; color: inherit; text-decoration: none; }
+    .franchise-link .poster { transition: transform .15s ease, border-color .15s ease; border: 2px solid transparent; }
+    .franchise-link:hover .poster, .franchise-link:focus-visible .poster { transform: scale(1.04); border-color: #c4a9ff; }
+    .franchise-link:hover strong, .franchise-link:focus-visible strong { text-decoration: underline; }
     @media (max-width: 850px) { .stats { grid-template-columns: repeat(3, 1fr); } }
     @media (max-width: 560px) {
       .wrap { padding: 30px 16px 60px; }
@@ -472,20 +476,35 @@
             poster.alt = `Poster for ${film.title}`;
             poster.loading = "lazy";
           }
-          tile.append(poster, element("strong", film.title), element("span", String(film.year || ""), "year"));
+          const link = element("a", "", "franchise-link");
+          link.href = film.letterboxd_url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.title = `Open ${film.title} on Letterboxd`;
+          link.append(poster, element("strong", film.title));
+          tile.append(link, element("span", String(film.year || ""), "year"));
           if (film.watched) tile.append(element("div", `✓ Watched${film.rss_watched ? " · RSS" : ""}`, "badge"));
           tile.append(element("div", film.owned ? "On Shelf" : "Missing", "badge"));
           if (film.rating != null) tile.append(element("div", `★ ${film.rating} / 5`, "year"));
           films.append(tile);
         }
+        const nextUnwatched = item.parts.find(film => !film.watched);
         const pick = element("button", "Pick next in this franchise", "primary");
         pick.type = "button";
-        pick.addEventListener("click", () => {
+        pick.disabled = !nextUnwatched;
+        pick.addEventListener("click", async () => {
+          const run = ++recommendationRun;
           setWatchLaterView(false);
-          $("mode").value = "Franchise Gap";
-          $("prompt").value = `Pick the next film in ${item.name}.`;
           setView("picker");
-          $("prompt").focus();
+          setStatus("pick-status", "Finding the next film…");
+          try {
+            const data = await readResponse(await fetch(`/api/movie/by-tmdb/${nextUnwatched.tmdb_id}?collection_id=${item.collection_id}`));
+            if (run !== recommendationRun) return;
+            setStatus("pick-status", "");
+            showPicks(data);
+          } catch (error) {
+            if (run === recommendationRun) setStatus("pick-status", error.message || "Could not find the next film.", true);
+          }
         });
         content.append(films, pick);
         card.append(summary, content);
@@ -628,7 +647,7 @@
       $("watch-later-toggle").setAttribute("aria-pressed", "false");
       $("results-title").textContent = "Your picks";
       renderCards(data.picks);
-      $("tier").textContent = data.tier + " tier";
+      $("tier").textContent = data.label || `${data.tier} tier`;
       $("results").hidden = false;
     }
     function showWatchLater() {

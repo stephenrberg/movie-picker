@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 
-from app import db
+from app import db, watch_providers
 
 logger = logging.getLogger(__name__)
 
@@ -94,4 +94,4 @@ def availability(title, year):
             logger.warning("Watchmode lookup failed: %s", type(exc).__name__)
             return dict(EMPTY)
         _store(title, year, services)
-    return {"where_to_watch": services}
+    return {"where_to_watch": watch_providers.filter_providers(services)}

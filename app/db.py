@@ -104,6 +104,11 @@ def init_db():
                 data TEXT NOT NULL,
                 PRIMARY KEY (title, year)
             );
+            CREATE TABLE IF NOT EXISTS tmdb_movie_cache (
+                tmdb_id INTEGER PRIMARY KEY,
+                data TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
             DROP TABLE IF EXISTS poster_cache;
             """
         )

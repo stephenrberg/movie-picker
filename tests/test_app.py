@@ -18,7 +18,7 @@ import httpx
 from fastapi.testclient import TestClient
 from google.genai import _api_client, errors
 
-from app import db, omdb, posters, recommender, rss, tmdb_sync, watchmode
+from app import db, omdb, posters, recommender, rss, tmdb_sync, watch_providers, watchmode
 from app.main import app
 
 
@@ -176,6 +176,65 @@ class AppTests(unittest.TestCase):
         self.assertEqual(filtered["counts"], data["counts"])
         self.assertEqual([item["name"] for item in filtered["franchises"]], ["Delta Collection"])
         self.assertEqual(self.client.get("/api/franchises?status=invalid").status_code, 422)
+
+    def test_franchise_parts_link_to_imported_letterboxd_uri_or_tmdb_redirect(self):
+        self.seed_franchise_gaps(include_next_on_shelf=False)
+        franchise = next(item for item in self.client.get("/api/franchises").json()["franchises"]
+                         if item["name"] == "Friday the 13th Collection")
+        urls = {part["tmdb_id"]: part["letterboxd_url"] for part in franchise["parts"]}
+        self.assertEqual(urls[1], "https://boxd.it/friday1")
+        self.assertEqual(urls[3], "https://letterboxd.com/tmdb/3/")
+
+    def test_pick_next_in_franchise_returns_next_unwatched_film_without_gemini(self):
+        self.seed_franchise_gaps(include_next_on_shelf=False)
+        details = {
+            "title": "Friday the 13th: The Final Chapter", "year": 1984, "poster_url": None, "runtime": 91,
+            "genres": ["Horror"], "director": "Danny Steinmann", "tmdb_rating": 5.5, "tmdb_votes": 100,
+            "overview": "Jason returns.", "where_to_watch": [{"name": "Stan", "type": "sub", "url": None}],
+        }
+        with patch.object(tmdb_sync, "api_key", return_value="key"), \
+                patch.object(posters, "movie_by_tmdb_id", return_value=details) as by_id, \
+                patch.object(omdb, "ratings", return_value={"rotten_tomatoes": 40, "metascore": None}), \
+                patch.object(recommender, "recommend") as gemini:
+            data = self.client.get("/api/movie/by-tmdb/3?collection_id=10").json()
+            mismatch = self.client.get("/api/movie/by-tmdb/4?collection_id=10")
+        gemini.assert_not_called()
+        by_id.assert_called_with(3)
+        self.assertEqual(data["label"], "Next in franchise")
+        card = data["picks"][0]
+        self.assertEqual(card["gap_or_pairing_note"],
+                         "Friday the 13th Collection — 3/5 watched · Next up in release order")
+        self.assertEqual(card["letterboxd_uri"], "https://letterboxd.com/tmdb/3/")
+        self.assertEqual((card["title"], card["year"], card["rotten_tomatoes"], card["where_to_watch"][0]["name"]),
+                         ("Friday the 13th: The Final Chapter", 1984, 40, "Stan"))
+        self.assertEqual(mismatch.status_code, 409)
+
+    def test_tmdb_movie_by_id_maps_au_watch_providers_and_caches_them(self):
+        url_base = "https://api.themoviedb.org/3/movie/9"
+        responses = {
+            url_base: {"title": "Nine", "release_date": "1984-05-01", "poster_path": "/p.jpg", "runtime": 99,
+                       "genres": [{"name": "Drama"}], "credits": {"crew": []}, "vote_average": 7,
+                       "vote_count": 10, "overview": "Overview."},
+            f"{url_base}/watch/providers": {"results": {"AU": {
+                "link": "https://www.themoviedb.org/movie/9/watch?locale=AU",
+                "flatrate": [{"provider_name": "Stan"}], "rent": [{"provider_name": "Apple"}],
+            }}},
+        }
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            return httpx.Response(200, json=responses[url], request=httpx.Request("GET", url))
+
+        with patch.dict(os.environ, {"TMDB_API_KEY": "key"}), patch.object(posters.httpx, "get", side_effect=fake_get):
+            first = posters.movie_by_tmdb_id(9)
+            second = posters.movie_by_tmdb_id(9)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(second, first)
+        self.assertEqual((first["title"], first["year"], first["poster_url"]),
+                         ("Nine", 1984, f"{posters.TMDB_IMAGE_BASE}/p.jpg"))
+        self.assertEqual([(service["name"], service["type"]) for service in first["where_to_watch"]],
+                         [("Stan", "subscription"), ("Apple", "rent")])
 
     def test_franchise_matching_handles_title_and_year_differences_without_guessing_remakes(self):
         films = [
@@ -1009,10 +1068,10 @@ class AppTests(unittest.TestCase):
         self.import_sample()
         candidates = db.get_candidates(False, False, True, None, None)
         sources = {"Beta": "Both", "Gamma": "Watchlist", "Delta": "Physical Collection"}
-        services = [{"name": "Netflix", "type": "sub", "url": "https://netflix.com"}]
+        services = [{"name": "Netflix", "type": "subscription", "url": "https://netflix.com"}]
         env = {"GEMINI_API_KEY_FREE": "free-key", "WATCHMODE_API_KEY": "wm-key"}
         with patch.dict(os.environ, env), patch.object(recommender, "_generate", return_value=model_response(candidates)):
-            with patch.object(watchmode, "_fetch", return_value=services) as fetch:
+            with patch.object(watchmode, "_fetch", return_value=[{**services[0], "type": "sub"}]) as fetch:
                 first = self.client.post("/api/recommend", json={}).json()
                 self.client.post("/api/recommend", json={})
         picks = {pick["title"]: pick for pick in first["picks"]}
@@ -1034,6 +1093,28 @@ class AppTests(unittest.TestCase):
                 connection.execute("UPDATE watchmode_cache SET data = ?", (json.dumps(entry),))
             watchmode.availability("Gamma", 1990)
         self.assertEqual(fetch.call_count, 2)
+
+
+class WatchProviderTypeTests(unittest.TestCase):
+    def test_parse_types_accepts_aliases_normalises_and_falls_back(self):
+        self.assertEqual(watch_providers.parse_types(" Flatrate, STREAM ,rent,rent"),
+                         frozenset({"subscription", "rent"}))
+        self.assertEqual(watch_providers.parse_types(""), frozenset({"subscription", "rent", "buy"}))
+        self.assertEqual(watch_providers.parse_types(None), frozenset({"subscription", "rent", "buy"}))
+        with self.assertRaises(ValueError):
+            watch_providers.parse_types("flatrate,free")
+
+    def test_filter_providers_keeps_only_enabled_types_with_display_labels(self):
+        services = [
+            {"name": "Stan", "type": "flatrate", "url": None},
+            {"name": "Apple", "type": "rent", "url": None},
+            {"name": "Google", "type": "buy", "url": None},
+            {"name": "Tubi", "type": "free", "url": None},
+        ]
+        with patch.object(watch_providers, "ENABLED_TYPES", frozenset({"subscription"})):
+            self.assertEqual(watch_providers.filter_providers(services),
+                             [{"name": "Stan", "type": "subscription", "url": None}])
+            self.assertEqual(watch_providers.filter_providers([services[1], services[2]]), [])
 
 
 class TmdbCacheTests(unittest.TestCase):
