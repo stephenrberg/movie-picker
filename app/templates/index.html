@@ -116,8 +116,9 @@
     .franchise-film.missing .poster { opacity: .5; }
     .franchise-film .year { font-size: .75rem; }
     .franchise-link { display: block; color: inherit; text-decoration: none; }
-    .franchise-link .poster { transition: transform .15s ease, border-color .15s ease; border: 2px solid transparent; }
-    .franchise-link:hover .poster, .franchise-link:focus-visible .poster { transform: scale(1.04); border-color: #c4a9ff; }
+    .franchise-link .poster, .poster-link .poster { transition: transform .15s ease, border-color .15s ease; border: 2px solid transparent; }
+    .franchise-link:hover .poster, .franchise-link:focus-visible .poster, .poster-link:hover .poster, .poster-link:focus-visible .poster { transform: scale(1.04); border-color: #c4a9ff; }
+    .poster-link { display: block; max-width: 200px; }
     .franchise-link:hover strong, .franchise-link:focus-visible strong { text-decoration: underline; }
     @media (max-width: 850px) { .stats { grid-template-columns: repeat(3, 1fr); } }
     @media (max-width: 560px) {
@@ -187,7 +188,7 @@
       <p class="hint">Set the scene, narrow your collection, and let Gemini do the rest.</p>
       <form id="pick-form">
         <div class="filters">
-          <label class="toggle"><input type="checkbox" id="physical"> Physical collection only</label>
+          <label class="toggle"><input type="checkbox" id="physical" checked> Physical collection only</label>
           <label class="toggle"><input type="checkbox" id="watchlist"> Watchlist only</label>
           <label class="toggle"><input type="checkbox" id="unwatched" checked> Unwatched only</label>
           <button type="button" class="saved-toggle" id="watch-later-toggle" aria-pressed="false">Watch later (0)</button>
@@ -561,12 +562,22 @@
       cards.replaceChildren();
       for (const pick of picks) {
         const card = element("article", "", "card");
+        const letterboxdUrl = pick.letterboxd_uri || (pick.tmdb_id ? `https://letterboxd.com/tmdb/${pick.tmdb_id}/` : null);
         let poster;
         if (pick.poster_url) {
-          poster = element("img", "", "poster");
-          poster.src = pick.poster_url;
-          poster.alt = `Poster for ${pick.title}`;
-          poster.loading = "lazy";
+          const image = element("img", "", "poster");
+          image.src = pick.poster_url;
+          image.alt = `Poster for ${pick.title}`;
+          image.loading = "lazy";
+          poster = image;
+          if (letterboxdUrl) {
+            poster = element("a", "", "poster-link");
+            poster.href = letterboxdUrl;
+            poster.target = "_blank";
+            poster.rel = "noopener noreferrer";
+            poster.title = `Open ${pick.title} on Letterboxd`;
+            poster.append(image);
+          }
         } else {
           poster = element("div", "No poster", "poster poster-placeholder");
         }

@@ -63,6 +63,7 @@ def _details(api_key, tmdb_id):
         None,
     )
     return {
+        "tmdb_id": data.get("id"),
         "title": data.get("title"),
         "year": int(data["release_date"][:4]) if data.get("release_date") else None,
         "poster_path": data.get("poster_path"),
@@ -103,6 +104,7 @@ def _info(data):
     poster_path = data.get("poster_path")
     return {
         "poster_url": f"{TMDB_IMAGE_BASE}{poster_path}" if poster_path else None,
+        "tmdb_id": data.get("tmdb_id"),
         "runtime": data.get("runtime"),
         "genres": data.get("genres", []),
         "director": data.get("director"),
